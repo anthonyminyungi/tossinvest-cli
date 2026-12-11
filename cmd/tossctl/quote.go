@@ -79,7 +79,10 @@ func newQuoteCmd(opts *rootOptions) *cobra.Command {
 				}
 				var charts []domain.Chart
 				for _, q := range quotes {
-					chart, err := app.client.GetChart(ctx, q.ProductCode, "3m", 30)
+					// Symbol is populated by both adapters; ProductCode is empty
+					// on official-sourced quotes, which broke every batch chart
+					// whenever official credentials were configured.
+					chart, err := app.client.GetChart(ctx, q.Symbol, "3m", 30)
 					if err != nil {
 						fmt.Fprintf(warnW, "warning: chart unavailable for %s: %v\n", q.Symbol, err)
 						charts = append(charts, domain.Chart{})
@@ -166,6 +169,7 @@ func newQuoteCmd(opts *rootOptions) *cobra.Command {
 	chartCmd := &cobra.Command{
 		Use:         "chart <symbol or name>",
 		Short:       i18n.T("quote.chart.short"),
+		Long:        i18n.T("quote.chart.long"),
 		Args:        cobra.MinimumNArgs(1),
 		Annotations: map[string]string{"source": "both"},
 		RunE: func(cmd *cobra.Command, args []string) error {

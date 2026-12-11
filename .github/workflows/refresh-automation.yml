@@ -1,0 +1,68 @@
+name: Refresh Automation PRs
+
+# Strict required checks go stale after another PR lands. Refresh only the
+# allowlisted, bot-authored data PRs; never loosen main's ruleset.
+on:
+  push:
+    branches: [main]
+  # GITHUB_TOKEN auto-merges do not emit follow-up push workflow runs.
+  # Recover stale bot PRs within six hours without workflow_run chains.
+  schedule:
+    - cron: '43 2,8,14,20 * * *'
+  workflow_dispatch:
+
+permissions:
+  # Least privilege by default: the pending job only lists PRs. The refresh
+  # job below re-raises what it needs to push and open automation PRs.
+  contents: read
+  pull-requests: read
+
+jobs:
+  pending:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      families: ${{ steps.list.outputs.families }}
+    steps:
+      - name: Find pending bot data families without checkout
+        id: list
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          families="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --limit 100 \
+            --json headRefName,author,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false and (.author.login == "app/github-actions" or .author.login == "github-actions[bot]")) | .headRefName | capture("^automation/(?<family>repository-metadata|wts-monitor|daily-monitor|website-changelog)(?:-[a-z0-9-]+)?$").family] | unique')"
+          echo "families=$(jq -c . <<< "$families")" >> "$GITHUB_OUTPUT"
+  refresh:
+    needs: pending
+    if: needs.pending.outputs.families != '[]'
+    runs-on: ubuntu-latest
+    # approve_automation_ci.sh may wait twice (~2.5 min each) when GitHub drops
+    # the pull_request event and the PR has to be reopened.
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        family: ${{ fromJSON(needs.pending.outputs.families) }}
+    concurrency:
+      group: automation-${{ matrix.family }}
+      cancel-in-progress: false
+    permissions:
+      contents: write # push rebased automation branches
+      pull-requests: write # comment/update automation PRs
+      actions: write # approve the attached CI run (tools/approve_automation_ci.sh)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Refresh existing data PR and its attached checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FAMILY: ${{ matrix.family }}
+        run: |
+          bash tools/open_automation_pr.sh --prepare "automation/$FAMILY"
+          bash tools/open_automation_pr.sh "automation/$FAMILY" "chore($FAMILY): 자동 갱신"

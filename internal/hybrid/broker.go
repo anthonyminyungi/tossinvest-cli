@@ -13,7 +13,9 @@ package hybrid
 //   - PlacePendingOrder: WTS when off==nil, preference is WTS, or the intent is a
 //     WTS-unique capability (see officialEligiblePlace); otherwise official.
 //   - Cancel/Amend: WTS when off==nil or preference is WTS; otherwise official.
-//   - GetOrderAvailableActions: ALWAYS WTS — the official API has no equivalent.
+//   - GetOrderAvailableActions: follows the same Cancel/Amend routing — skips WTS
+//     when routing to official (which validates cancellability server-side), and
+//     delegates to WTS only when the mutation itself runs on WTS.
 
 import (
 	"context"
@@ -21,7 +23,6 @@ import (
 	"io"
 
 	"github.com/JungHoonGhae/tossinvest-cli/internal/orderintent"
-	"github.com/JungHoonGhae/tossinvest-cli/internal/routing"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/trading"
 )
 
@@ -31,7 +32,7 @@ import (
 // only reason the double-order guard is unit-testable.
 type officialOrderer interface {
 	PlaceOrder(ctx context.Context, intent orderintent.PlaceIntent) (trading.MutationResult, error)
-	CancelOrder(ctx context.Context, orderID string) (trading.MutationResult, error)
+	CancelOrder(ctx context.Context, intent orderintent.CancelIntent) (trading.MutationResult, error)
 	ModifyOrder(ctx context.Context, intent orderintent.AmendIntent) (trading.MutationResult, error)
 }
 
@@ -64,7 +65,7 @@ func (c *Client) Broker() trading.Broker {
 // brokerage, so a retry risks a duplicate. The wrapped error tells the user to
 // verify acceptance via `tossctl orders` before retrying.
 func (b *hybridBroker) PlacePendingOrder(ctx context.Context, intent orderintent.PlaceIntent) (trading.MutationResult, error) {
-	if b.off == nil || b.pol.Prefer == routing.WTS || !officialEligiblePlace(intent) {
+	if b.pol.mutationPath(b.off != nil, &intent) == mutationWTS {
 		return b.wts.PlacePendingOrder(ctx, intent)
 	}
 	res, err := b.off.PlaceOrder(ctx, intent)
@@ -77,10 +78,10 @@ func (b *hybridBroker) PlacePendingOrder(ctx context.Context, intent orderintent
 // CancelPendingOrder routes by config only (no intent eligibility to judge).
 // No cross-fallback on official failure.
 func (b *hybridBroker) CancelPendingOrder(ctx context.Context, intent orderintent.CancelIntent) (trading.MutationResult, error) {
-	if b.off == nil || b.pol.Prefer == routing.WTS {
+	if b.pol.mutationPath(b.off != nil, nil) == mutationWTS {
 		return b.wts.CancelPendingOrder(ctx, intent)
 	}
-	res, err := b.off.CancelOrder(ctx, intent.OrderID)
+	res, err := b.off.CancelOrder(ctx, intent)
 	if err != nil {
 		return trading.MutationResult{}, fmt.Errorf("공식 경로 취소 실패 — 중복 처리 방지를 위해 웹 세션으로 자동 재시도하지 않습니다. `tossctl orders` 로 상태를 확인한 뒤 다시 시도하세요: %w", err)
 	}
@@ -89,7 +90,7 @@ func (b *hybridBroker) CancelPendingOrder(ctx context.Context, intent orderinten
 
 // AmendPendingOrder routes by config only. No cross-fallback on official failure.
 func (b *hybridBroker) AmendPendingOrder(ctx context.Context, intent orderintent.AmendIntent) (trading.MutationResult, error) {
-	if b.off == nil || b.pol.Prefer == routing.WTS {
+	if b.pol.mutationPath(b.off != nil, nil) == mutationWTS {
 		return b.wts.AmendPendingOrder(ctx, intent)
 	}
 	res, err := b.off.ModifyOrder(ctx, intent)
@@ -99,22 +100,34 @@ func (b *hybridBroker) AmendPendingOrder(ctx context.Context, intent orderintent
 	return res, nil
 }
 
-// GetOrderAvailableActions ALWAYS uses WTS: the official Open API exposes no
-// equivalent pre-check, so there is nothing to route.
+// GetOrderAvailableActions follows the same Cancel/Amend routing policy.
+// The official Open API has no available-actions pre-check — its cancel and
+// modify endpoints validate cancellability server-side — so when routing to
+// official, return an empty set without touching the WTS web session (matching
+// ops.OfficialBroker). On the WTS path, delegate to the WTS pre-check.
 func (b *hybridBroker) GetOrderAvailableActions(ctx context.Context, orderID string) (map[string]any, error) {
+	if b.pol.mutationPath(b.off != nil, nil) == mutationOfficial {
+		return map[string]any{}, nil
+	}
 	return b.wts.GetOrderAvailableActions(ctx, orderID)
 }
 
 // officialEligiblePlace reports whether the official Open API can serve this
 // place intent. It returns false (→ WTS) only for orders the official path
-// cannot do: KRW-settlement FRACTIONAL orders are a WTS-unique capability — the
-// official fractional buy endpoint takes a USD orderAmount, not a KRW amount.
-// Everything else — regular limit/market in KR or US, and USD-settled US
-// fractional orders — is eligible. When genuinely unsure, the safe default is
-// false (WTS is the proven path).
+// cannot do: KRW-settlement US orders are a WTS-unique capability — the
+// official API prices US fractional-buy amounts and US limit prices in USD
+// and converts nothing, while WTS converts KRW at request time. Everything
+// else — KR orders, USD-settled US orders, and share-quantity US market
+// orders (no currency value transmitted) — is eligible. When genuinely
+// unsure, the safe default is false (WTS is the proven path).
 func officialEligiblePlace(intent orderintent.PlaceIntent) bool {
-	if intent.Fractional && intent.CurrencyMode == "KRW" {
-		return false
+	if intent.CurrencyMode == "KRW" {
+		if intent.Fractional {
+			return false
+		}
+		if intent.Market == "us" && intent.OrderType == "limit" {
+			return false
+		}
 	}
 	return true
 }

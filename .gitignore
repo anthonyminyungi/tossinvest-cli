@@ -17,9 +17,12 @@
 /auth-helper/**/__pycache__/
 /auth-helper/*.egg-info/
 /tools/**/__pycache__/
+/.venv-readme/
 *.pyc
 
+*.har
 /fixtures/raw/
+/fixtures/har/
 /docs/plans/
 
 /.gstack/

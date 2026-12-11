@@ -26,11 +26,26 @@ const (
 	// 스펙이 지정한 재연결 백오프 (1s → 2s → 4s …, REST 429 대응과 동일).
 	streamInitialBackoff = 1 * time.Second
 	streamMaxBackoff     = 60 * time.Second
+
+	// 이 시간 이상 유지된 연결 뒤의 절단은 일시 장애로 보고 백오프를 리셋한다.
+	// 짧게 깨지는 반복 장애만 백오프를 키운다.
+	streamHealthyThreshold = time.Minute
 )
 
 // ErrStreamShutdown 은 서버 배포 직전에 오는 server-shutdown 프레임이다. 장애가
 // 아니라 예고된 핸드오프라 백오프를 키우지 않고 곧바로 재연결한다.
 var ErrStreamShutdown = errors.New("official: server requested reconnect")
+
+// ErrStreamUnauthorized marks a websocket handshake the server refused for
+// credentials reasons (401 even after a token refresh, or 403). Refreshing or
+// retrying cannot fix it — the key is revoked, rotated, or the IP is not
+// allowed — so StreamWithRetry returns it instead of looping forever.
+var ErrStreamUnauthorized = errors.New("official: websocket handshake unauthorized")
+
+// ErrStreamAuthRevoked marks a server-sent auth-revoked frame: the token was
+// re-validated mid-connection and rejected. Reconnecting with a fresh token
+// usually fixes it; revocation right after such a reconnect does not.
+var ErrStreamAuthRevoked = errors.New("official: stream token revoked (auth-revoked)")
 
 // Subscription 은 구독 선언 배열의 항목 하나다. Type 은 "trade:us" · "orderbook:kr" ·
 // "personal:order", Codes 는 심볼 목록(주문 채널은 accountSeq 를 문자열로).
@@ -77,15 +92,40 @@ func (c *Client) Stream(ctx context.Context, subs []Subscription, handler func(S
 	}
 	tok, err := c.tm.token(ctx)
 	if err != nil {
+		// 교체·폐기된 키는 토큰 교환 단계에서 이미 ErrAuth/ErrIPNotAllowed 로 온다.
+		if isPermanentAuth(err) {
+			return fmt.Errorf("%w: %w", ErrStreamUnauthorized, err)
+		}
 		return err
 	}
 
-	conn, resp, err := websocket.Dial(ctx, c.streamURLOrDefault(), &websocket.DialOptions{
-		HTTPClient: c.hc,
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}},
-	})
+	dial := func(tok string) (*websocket.Conn, *http.Response, error) {
+		return websocket.Dial(ctx, c.streamURLOrDefault(), &websocket.DialOptions{
+			HTTPClient: c.hc,
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}},
+		})
+	}
+	conn, resp, err := dial(tok)
+	if err != nil && resp != nil && resp.StatusCode == http.StatusUnauthorized {
+		// 캐시 토큰이 폐기·교체됐을 수 있다: refresh 후 한 번만 다시 다이얼한다.
+		// 그래도 401이면 자격증명 자체가 문제라 영원히 재시도해 봐야 소용없다.
+		refreshed, rerr := c.tm.refresh(ctx, tok)
+		if rerr != nil {
+			// refresh 자체의 429·5xx·네트워크 장애는 일시적이다: 재시도 가능한
+			// 오류로 돌려주고, 자격증명 거부일 때만 영구 실패로 본다.
+			if isPermanentAuth(rerr) {
+				return fmt.Errorf("%w: token refresh: %w", ErrStreamUnauthorized, rerr)
+			}
+			return fmt.Errorf("official: websocket token refresh: %w", rerr)
+		}
+		tok = refreshed
+		conn, resp, err = dial(tok)
+	}
 	if err != nil {
 		// 인증·허용 IP 실패는 handshake 의 HTTP 상태로만 온다 (101 이 아니면 본문 없음).
+		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			return fmt.Errorf("official: websocket handshake HTTP %d (permanent, not retrying): %w", resp.StatusCode, ErrStreamUnauthorized)
+		}
 		if resp != nil {
 			return fmt.Errorf("official: websocket handshake HTTP %d: %w", resp.StatusCode, err)
 		}
@@ -126,6 +166,16 @@ func (c *Client) Stream(ctx context.Context, subs []Subscription, handler func(S
 		if frame.Type == "error" && frame.Error != nil && frame.Error.Code == "server-shutdown" {
 			return ErrStreamShutdown
 		}
+		if frame.Type == "error" && frame.Error != nil && frame.Error.Code == "auth-revoked" {
+			// AsyncAPI 1.2.3: the server re-validates the token mid-connection
+			// and closes on expiry, reissue/revocation, an IP removed from the
+			// allowlist, or an unsupported account. Swap the token now so the
+			// reconnect does not first try the revoked one.
+			if _, rerr := c.tm.refresh(ctx, tok); rerr != nil && isPermanentAuth(rerr) {
+				return fmt.Errorf("%w: token refresh after auth-revoked: %w", ErrStreamUnauthorized, rerr)
+			}
+			return ErrStreamAuthRevoked
+		}
 	}
 }
 
@@ -154,14 +204,39 @@ func (c *Client) StreamWithRetry(ctx context.Context, subs []Subscription, handl
 		logf = func(string, ...any) {}
 	}
 	backoff := streamInitialBackoff
+	revokedBefore := false
 	for {
+		started := time.Now()
 		err := c.Stream(ctx, subs, handler)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// 자격증명·허용 IP 거부는 재시도로 고쳐지지 않는다: 영원히
+		// 재연결하는 대신 호출자에게 반환한다 (logf 에만 남기고 묻지 않는다).
+		if errors.Is(err, ErrStreamUnauthorized) {
+			return err
+		}
+		if errors.Is(err, ErrStreamAuthRevoked) {
+			// Revoked again soon after reconnecting with a fresh token: the
+			// cause is not the token (IP allowlist, unsupported account), so
+			// reconnecting forever cannot fix it.
+			if revokedBefore && !streamResetBackoff(time.Since(started)) {
+				return fmt.Errorf("%w: revoked again right after reconnecting with a fresh token (check the allowed IPs and the subscribed account)", ErrStreamUnauthorized)
+			}
+			revokedBefore = true
+			logf("stream: server revoked the token (auth-revoked); reconnecting with a fresh token")
+			backoff = streamInitialBackoff
+			continue
+		}
+		revokedBefore = false
 		if errors.Is(err, ErrStreamShutdown) {
 			// 예고된 배포 핸드오프 — 백오프를 키우지 않는다.
 			logf("stream: server requested reconnect")
+			backoff = streamInitialBackoff
+		} else if streamResetBackoff(time.Since(started)) {
+			// 오래 유지된 연결 뒤의 절단은 일시 장애다: 최대값에서
+			// 이어가지 않고 처음부터 다시 기다린다.
+			logf("stream: disconnected after %s, resetting backoff: %v", time.Since(started).Round(time.Second), err)
 			backoff = streamInitialBackoff
 		} else {
 			logf("stream: disconnected, reconnecting in %s: %v", backoff, err)
@@ -171,10 +246,23 @@ func (c *Client) StreamWithRetry(ctx context.Context, subs []Subscription, handl
 			return ctx.Err()
 		case <-time.After(backoff):
 		}
+		// 지금 값으로 기다린 뒤에 키운다: 1s → 2s → 4s … (로그와 실제 대기가 일치).
 		if backoff < streamMaxBackoff {
 			backoff *= 2
 		}
 	}
+}
+
+// isPermanentAuth reports a credentials rejection that retrying cannot fix.
+func isPermanentAuth(err error) bool {
+	return errors.Is(err, ErrAuth) || errors.Is(err, ErrIPNotAllowed)
+}
+
+// streamResetBackoff reports whether a disconnect after the given uptime is a
+// transient blip (reset to the initial backoff) rather than a flapping loop
+// (keep growing). Healthy connections reset; short-lived ones keep backing off.
+func streamResetBackoff(uptime time.Duration) bool {
+	return uptime >= streamHealthyThreshold
 }
 
 func (c *Client) streamURLOrDefault() string {
@@ -185,7 +273,8 @@ func (c *Client) streamURLOrDefault() string {
 }
 
 // StreamSubscriptions builds the declaration array from per-channel symbol
-// lists. 시장 구분(kr/us)은 심볼 모양으로 정한다 — KRX 는 6자리 숫자, US 는 티커.
+// lists. Numeric-leading six-character alphanumeric codes are inferred as KR;
+// other symbols are treated as US tickers. Server subscription support may vary.
 func StreamSubscriptions(trade, orderbook []string, accountSeqs []string) []Subscription {
 	var subs []Subscription
 	for _, ch := range []struct {
@@ -212,13 +301,14 @@ func StreamSubscriptions(trade, orderbook []string, accountSeqs []string) []Subs
 	return subs
 }
 
-// marketOf classifies a symbol: KRX codes are 6 digits, everything else is US.
+// marketOf uses the same numeric-leading convention as WTS symbol resolution.
+// This includes codes such as 0101N0 without mistaking six-letter US tickers for KR.
 func marketOf(symbol string) string {
-	if len(symbol) != 6 {
+	if len(symbol) != 6 || symbol[0] < '0' || symbol[0] > '9' {
 		return "us"
 	}
 	for _, r := range symbol {
-		if r < '0' || r > '9' {
+		if !((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')) {
 			return "us"
 		}
 	}

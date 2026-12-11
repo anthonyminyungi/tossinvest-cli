@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 )
 
 type LoginResult struct {
@@ -28,6 +29,15 @@ func (PythonLoginRunner) Login(ctx context.Context, cfg LoginConfig) (*LoginResu
 	if cfg.HelperDir == "" {
 		return nil, fmt.Errorf("auth helper directory is not configured")
 	}
+	// Refuse to execute before checking the module actually lives in the
+	// configured directory: without this, a mis-pointed (or CWD-relative)
+	// HelperDir would run whatever `tossctl_auth_helper` Python happens to
+	// resolve — including a planted package in the current directory.
+	// Developers running from a source checkout point TOSSCTL_AUTH_HELPER_DIR
+	// at the repo's auth-helper directory explicitly.
+	if info, err := os.Stat(filepath.Join(cfg.HelperDir, "tossctl_auth_helper", "__main__.py")); err != nil || info.IsDir() {
+		return nil, fmt.Errorf("auth helper module not found in %q: set TOSSCTL_AUTH_HELPER_DIR to the auth-helper directory", cfg.HelperDir)
+	}
 	if cfg.StorageStatePath == "" {
 		return nil, fmt.Errorf("auth helper storage-state path is not configured")
 	}
@@ -45,11 +55,26 @@ func (PythonLoginRunner) Login(ctx context.Context, cfg LoginConfig) (*LoginResu
 	if cfg.QROutputPath != "" {
 		args = append(args, "--qr-output", cfg.QROutputPath)
 	}
+	if cfg.Phone != nil {
+		// Phone login needs no window: the approval happens on the phone.
+		if !cfg.Headless {
+			args = append(args, "--headless")
+		}
+		args = append(args, "--phone")
+	}
 
 	cmd := exec.CommandContext(ctx, cfg.PythonBin, args...)
 	cmd.Dir = cfg.HelperDir
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1")
+	if cfg.Phone != nil {
+		// Environment, not argv: argv is visible to every local user via ps.
+		cmd.Env = append(cmd.Env,
+			"TOSSCTL_LOGIN_NAME="+cfg.Phone.Name,
+			"TOSSCTL_LOGIN_BIRTH="+cfg.Phone.Birth,
+			"TOSSCTL_LOGIN_PHONE="+cfg.Phone.Number,
+		)
+	}
 
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout

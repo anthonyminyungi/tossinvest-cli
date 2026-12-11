@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -83,12 +82,12 @@ type apiEnvelope struct {
 func (c *Client) doRequest(req *http.Request) (int, []byte, error) {
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %s", ErrTransport, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrTransport, err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBodyCapped(resp.Body, maxJSONBodyBytes)
 	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("%w: reading body: %s", ErrTransport, err)
+		return resp.StatusCode, nil, fmt.Errorf("%w: reading body: %w", ErrTransport, err)
 	}
 	return resp.StatusCode, body, nil
 }
@@ -124,11 +123,13 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, out any) er
 
 // ensureAccountSeq returns the account sequence number, resolving it lazily
 // when no seq was provided via WithAccountSeq. The first call (accountSeq==0)
-// fetches /api/v1/accounts, parses the first entry's ID, and caches the result.
-// Subsequent calls return the cached value with no network round-trip. The mu
-// field serialises concurrent first-call resolution so /accounts is called at
-// most once. Callers that set WithAccountSeq at construction time skip the
-// fetch entirely.
+// fetches /api/v1/accounts: a single account is used as-is, but two or more
+// are refused — silently picking accounts[0] could send reads and orders to a
+// different account than the WTS primary, so the user must set
+// openapi.account_seq explicitly. The resolved value is cached; the mu field
+// serialises concurrent first-call resolution so /accounts is called at most
+// once. Callers that set WithAccountSeq at construction time skip the fetch
+// entirely.
 func (c *Client) ensureAccountSeq(ctx context.Context) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -142,12 +143,27 @@ func (c *Client) ensureAccountSeq(ctx context.Context) (int, error) {
 	if len(accts) == 0 {
 		return 0, fmt.Errorf("lazy account-seq resolution: no accounts found")
 	}
+	if len(accts) > 1 {
+		ids := make([]string, 0, len(accts))
+		for _, a := range accts {
+			ids = append(ids, a.ID)
+		}
+		return 0, fmt.Errorf("%w: %d accounts found (%s) — refusing to guess; set openapi.account_seq explicitly", ErrAccountAmbiguous, len(accts), strings.Join(ids, ", "))
+	}
 	seq, err := strconv.Atoi(accts[0].ID)
 	if err != nil {
 		return 0, fmt.Errorf("lazy account-seq resolution: parsing account ID %q: %w", accts[0].ID, err)
 	}
 	c.accountSeq = seq
 	return seq, nil
+}
+
+// ResolveAccountSeq reports the X-Tossinvest-Account sequence this client
+// sends: the configured value, or the lazily resolved single account. It
+// exists so surfaces (e.g. `openapi status`) can show which account is in
+// use without duplicating the resolution logic.
+func (c *Client) ResolveAccountSeq(ctx context.Context) (int, error) {
+	return c.ensureAccountSeq(ctx)
 }
 
 // getAcct is like get but also resolves the account sequence (lazily if needed)
@@ -200,7 +216,7 @@ func (c *Client) send(ctx context.Context, makeReq func(tok string) (*http.Reque
 	}
 	if code == http.StatusUnauthorized {
 		// Force-refresh the token and retry once.
-		tok, err = c.tm.refresh(ctx)
+		tok, err = c.tm.refresh(ctx, tok)
 		if err != nil {
 			return err
 		}
@@ -229,7 +245,7 @@ func (c *Client) deleteAcct(ctx context.Context, path string, out any) error {
 	makeReq := func(tok string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, rawURL, nil)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s", ErrTransport, err)
+			return nil, fmt.Errorf("%w: %w", ErrTransport, err)
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("X-Tossinvest-Account", strconv.Itoa(seq))
@@ -252,7 +268,7 @@ func (c *Client) getWithHeaders(ctx context.Context, path string, q url.Values, 
 	makeReq := func(tok string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s", ErrTransport, err)
+			return nil, fmt.Errorf("%w: %w", ErrTransport, err)
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		for k, v := range extraHeaders {
@@ -283,13 +299,13 @@ func (c *Client) postWithHeaders(ctx context.Context, path string, body any, ext
 
 	encoded, err := json.Marshal(body)
 	if err != nil {
-		return fmt.Errorf("%w: marshalling request body: %s", ErrTransport, err)
+		return fmt.Errorf("%w: marshalling request body: %w", ErrTransport, err)
 	}
 
 	makeReq := func(tok string) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(encoded))
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s", ErrTransport, err)
+			return nil, fmt.Errorf("%w: %w", ErrTransport, err)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+tok)

@@ -5,16 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"github.com/JungHoonGhae/tossinvest-cli/internal/orderintent"
+	tradingflow "github.com/JungHoonGhae/tossinvest-cli/internal/trading"
 	"math"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/JungHoonGhae/tossinvest-cli/internal/domain"
-	"github.com/JungHoonGhae/tossinvest-cli/internal/orderintent"
-	tradingflow "github.com/JungHoonGhae/tossinvest-cli/internal/trading"
 )
 
 type pendingOrderDetails struct {
@@ -95,13 +92,14 @@ type exchangeQuoteForBuyEnvelope struct {
 	} `json:"result"`
 }
 
-var (
-	mutationReconcileAttempts = 8
-	mutationReconcileInterval = 250 * time.Millisecond
-	mutationCompletedLookback = 2 * time.Minute
-)
-
 func (c *Client) PlacePendingOrder(ctx context.Context, intent orderintent.PlaceIntent) (tradingflow.MutationResult, error) {
+	// The WTS web order API has no time-in-force field: buildPlaceBody always
+	// submits a plain limit/market order. Sending CLS/OPG through would
+	// silently execute a DAY order, so refuse before any network I/O.
+	// Official-API credentials route these via the hybrid broker instead.
+	if err := rejectNonDayTimeInForce(intent); err != nil {
+		return tradingflow.MutationResult{}, err
+	}
 	startedAt := time.Now()
 	if err := c.ensureTradingMetadata(ctx); err != nil {
 		return tradingflow.MutationResult{}, err
@@ -138,6 +136,9 @@ func (c *Client) PlacePendingOrder(ctx context.Context, intent orderintent.Place
 			ExchangeRate: usdRate,
 		}
 	}
+	// Snapshot before submit: reconcile must only consider orders that appear
+	// after this mutation, or a repeated identical order matches the old one.
+	excludeIDs, snapshotWarn := snapshotOrderIDs(ctx, c, intent.Market)
 	bodyPrepare, err := buildPlaceBody(productCode, info.Market.Code, intent, meta, true)
 	if err != nil {
 		return tradingflow.MutationResult{}, err
@@ -181,7 +182,40 @@ func (c *Client) PlacePendingOrder(ctx context.Context, intent orderintent.Place
 		return tradingflow.MutationResult{}, tradingflow.ErrInteractiveAuthRequired
 	}
 
-	return c.reconcilePlacedOrder(ctx, productCode, info.Symbol, intent.Market, intent.Price, intent.Quantity, startedAt)
+	res, err := newOrderReconciler(c).reconcile(ctx, reconciliationRequest{
+		kind: "place", productCode: productCode, symbol: info.Symbol, market: intent.Market,
+		priceKRW: intent.Price, quantity: intent.Quantity, side: intent.Side, startedAt: startedAt,
+		excludeIDs: excludeIDs,
+		// US wire values are not ledger-comparable (fractional buys zero
+		// quantity/price; KRW/USD inputs cross currencies): symbol, side,
+		// and snapshot newness identify the order instead.
+		// Only with a snapshot: without exclusion, loose matching could pick a
+		// pre-existing order on the same symbol/side and report its id.
+		matchLoose: intent.Market == "us" && excludeIDs != nil,
+	})
+	if err != nil {
+		return tradingflow.MutationResult{}, err
+	}
+	if snapshotWarn != "" {
+		res.Warnings = append(res.Warnings, snapshotWarn)
+	}
+	return res, nil
+}
+
+// rejectNonDayTimeInForce refuses CLS/OPG before any network I/O. The WTS web
+// order API has no time-in-force field — buildPlaceBody always submits a plain
+// limit/market order — so letting these through would silently execute a DAY
+// order. Official-API credentials route these via the hybrid broker instead.
+func rejectNonDayTimeInForce(intent orderintent.PlaceIntent) error {
+	if tif := strings.ToUpper(strings.TrimSpace(intent.TimeInForce)); tif != "" && tif != "DAY" {
+		return fmt.Errorf("WTS path drops time-in-force %q (plain DAY order would execute): %w — place CLS/OPG through the official API", intent.TimeInForce, tradingflow.ErrPlaceUnsupported)
+	}
+	// Same shape for the idempotency key: WTS has no such field, so a retry
+	// the caller believes is deduplicated would place a second order.
+	if intent.ClientOrderID != "" {
+		return fmt.Errorf("WTS path has no client order id (a retry would not be deduplicated): %w — use the official API for idempotent orders", tradingflow.ErrPlaceUnsupported)
+	}
+	return nil
 }
 
 func (c *Client) GetOrderAvailableActions(ctx context.Context, orderID string) (map[string]any, error) {
@@ -462,6 +496,21 @@ func containsAny(haystack string, needles ...string) bool {
 	return false
 }
 
+// verifyCancelSymbol checks the user-asserted symbol against the looked-up
+// order before mutating it. The intent symbol is required, so a mismatch is a
+// hard refusal; a resolution failure is too (fail-closed — a typo'd symbol
+// must not cancel an unchecked order).
+func (c *Client) verifyCancelSymbol(ctx context.Context, intent orderintent.CancelIntent, order pendingOrderDetails) error {
+	code, err := c.resolveProductCode(ctx, intent.Symbol)
+	if err != nil {
+		return fmt.Errorf("refusing to cancel order %q: cannot resolve symbol %q (%v)", intent.OrderID, intent.Symbol, err)
+	}
+	if code != order.StockCode {
+		return fmt.Errorf("refusing to cancel order %q: it belongs to product %q, not symbol %q", intent.OrderID, order.StockCode, intent.Symbol)
+	}
+	return nil
+}
+
 func (c *Client) CancelPendingOrder(ctx context.Context, intent orderintent.CancelIntent) (tradingflow.MutationResult, error) {
 	startedAt := time.Now()
 	if err := c.ensureTradingMetadata(ctx); err != nil {
@@ -471,7 +520,11 @@ func (c *Client) CancelPendingOrder(ctx context.Context, intent orderintent.Canc
 	if err != nil {
 		return tradingflow.MutationResult{}, err
 	}
+	if err := c.verifyCancelSymbol(ctx, intent, order); err != nil {
+		return tradingflow.MutationResult{}, err
+	}
 
+	excludeIDs, snapshotWarn := snapshotOrderIDs(ctx, c, orderintent.InferMarketFromStockCode(order.StockCode))
 	bodyPrepare, bodyCancel, err := buildCancelBodies(order)
 	if err != nil {
 		return tradingflow.MutationResult{}, err
@@ -508,7 +561,19 @@ func (c *Client) CancelPendingOrder(ctx context.Context, intent orderintent.Canc
 		expectedQty = order.Quantity
 	}
 
-	return c.reconcileCanceledOrder(ctx, intent.OrderID, order.StockCode, intent.Symbol, orderintent.InferMarketFromStockCode(order.StockCode), order.OrderPrice, expectedQty, startedAt)
+	res, err := newOrderReconciler(c).reconcile(ctx, reconciliationRequest{
+		kind: "cancel", originalOrderID: intent.OrderID, productCode: order.StockCode,
+		symbol: intent.Symbol, market: orderintent.InferMarketFromStockCode(order.StockCode),
+		priceKRW: order.OrderPrice, quantity: expectedQty, side: order.TradeType, startedAt: startedAt,
+		excludeIDs: excludeIDs,
+	})
+	if err != nil {
+		return tradingflow.MutationResult{}, err
+	}
+	if snapshotWarn != "" {
+		res.Warnings = append(res.Warnings, snapshotWarn)
+	}
+	return res, nil
 }
 
 func (c *Client) AmendPendingOrder(ctx context.Context, intent orderintent.AmendIntent) (tradingflow.MutationResult, error) {
@@ -526,11 +591,17 @@ func (c *Client) AmendPendingOrder(ctx context.Context, intent orderintent.Amend
 		return tradingflow.MutationResult{}, err
 	}
 
-	rate, err := c.getUSDBaseExchangeRate(ctx)
-	if err != nil {
-		return tradingflow.MutationResult{}, err
+	// KR amends are KRW-denominated: no dollar rate is fetched (or billed as
+	// a failure mode) for them.
+	var rate float64
+	if orderintent.InferMarketFromStockCode(order.StockCode) != "kr" {
+		rate, err = c.getUSDBaseExchangeRate(ctx)
+		if err != nil {
+			return tradingflow.MutationResult{}, err
+		}
 	}
 
+	excludeIDs, snapshotWarn := snapshotOrderIDs(ctx, c, orderintent.InferMarketFromStockCode(order.StockCode))
 	bodyPrepare, expectedPriceKRW, expectedQty, err := buildAmendBody(order, info.Market.Code, rate, intent.Quantity, intent.Price, true)
 	if err != nil {
 		return tradingflow.MutationResult{}, err
@@ -558,7 +629,19 @@ func (c *Client) AmendPendingOrder(ctx context.Context, intent orderintent.Amend
 		return tradingflow.MutationResult{}, tradingflow.ErrInteractiveAuthRequired
 	}
 
-	return c.reconcileAmendedOrder(ctx, intent.OrderID, order.StockCode, info.Symbol, orderintent.InferMarketFromStockCode(order.StockCode), expectedPriceKRW, expectedQty, startedAt)
+	res, err := newOrderReconciler(c).reconcile(ctx, reconciliationRequest{
+		kind: "amend", originalOrderID: intent.OrderID, productCode: order.StockCode,
+		symbol: info.Symbol, market: orderintent.InferMarketFromStockCode(order.StockCode),
+		priceKRW: expectedPriceKRW, quantity: expectedQty, side: order.TradeType, startedAt: startedAt,
+		excludeIDs: excludeIDs,
+	})
+	if err != nil {
+		return tradingflow.MutationResult{}, err
+	}
+	if snapshotWarn != "" {
+		res.Warnings = append(res.Warnings, snapshotWarn)
+	}
+	return res, nil
 }
 
 func (c *Client) HasPendingOrder(ctx context.Context, orderID string) (bool, error) {
@@ -668,7 +751,7 @@ func (c *Client) postJSONBytes(ctx context.Context, endpoint string, body []byte
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := readBodyCapped(resp.Body, maxJSONBodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -684,14 +767,40 @@ func (c *Client) lookupPendingOrder(ctx context.Context, orderID string) (pendin
 		return pendingOrderDetails{}, err
 	}
 
+	var matched []pendingOrderDetails
+	var labels []string
 	for _, order := range orders {
 		if order.ID != orderID && !orderMatchesID(order.Raw, orderID) {
 			continue
 		}
-		return decodePendingOrderDetails(order.Raw)
+		decoded, err := decodePendingOrderDetails(order.Raw)
+		if err != nil {
+			return pendingOrderDetails{}, err
+		}
+		matched = append(matched, decoded)
+		labels = append(labels, pendingOrderLabel(decoded))
 	}
+	if len(matched) == 0 {
+		return pendingOrderDetails{}, fmt.Errorf("pending order %s was not found", orderID)
+	}
+	// A bare order number can repeat across dates: cancelling the first match
+	// could hit another day's order, so refuse instead of guessing.
+	if len(matched) > 1 {
+		return pendingOrderDetails{}, fmt.Errorf("ambiguous order id %q matches %d pending orders (%s) — use the full date/order identifier", orderID, len(matched), strings.Join(labels, ", "))
+	}
+	return matched[0], nil
+}
 
-	return pendingOrderDetails{}, fmt.Errorf("pending order %s was not found", orderID)
+// pendingOrderLabel renders a match for ambiguity errors: the date/orderNo
+// composite the user must pass to disambiguate, when present.
+func pendingOrderLabel(order pendingOrderDetails) string {
+	if strings.TrimSpace(order.OrderedDate) != "" && strings.TrimSpace(order.OrderNo) != "" {
+		return order.OrderedDate + "/" + order.OrderNo
+	}
+	if strings.TrimSpace(order.OrderID) != "" {
+		return order.OrderID
+	}
+	return order.StockCode
 }
 
 func orderMatchesID(raw json.RawMessage, orderID string) bool {
@@ -762,16 +871,34 @@ func decodePendingOrderDetails(raw json.RawMessage) (pendingOrderDetails, error)
 }
 
 func buildAmendBody(order pendingOrderDetails, marketCode string, usdRate float64, quantity *float64, priceKRW *float64, withOrderKey bool) ([]byte, float64, float64, error) {
-	targetQty := order.Quantity
+	// Amend applies to the surviving quantity: default to what is still
+	// pending (the cancel path uses PendingQuantity for the same reason).
+	// Falling back to the total only when pending is unset keeps a data
+	// quirk from producing a zero-quantity amend.
+	targetQty := order.PendingQuantity
+	if targetQty <= 0 {
+		targetQty = order.Quantity
+	}
 	if quantity != nil {
 		targetQty = *quantity
 	}
 
 	targetPriceKRW := order.OrderPrice
-	targetPriceUSD := order.OrderUSDPrice
 	if priceKRW != nil {
 		targetPriceKRW = *priceKRW
-		targetPriceUSD = round2(targetPriceKRW / usdRate)
+	}
+	// KR orders are KRW-denominated on the wire (same as buildPlaceBody): no
+	// FX conversion. US orders send USD: a new KRW price divides by the
+	// current rate; a priceless (quantity-only) amend keeps the order's own
+	// USD price instead of re-deriving it from KRW at today's rate.
+	var priceValue float64
+	switch {
+	case orderintent.InferMarketFromStockCode(order.StockCode) == "kr":
+		priceValue = targetPriceKRW
+	case priceKRW == nil:
+		priceValue = order.OrderUSDPrice
+	default:
+		priceValue = roundUSDPrice(targetPriceKRW / usdRate)
 	}
 
 	payload := map[string]any{
@@ -779,7 +906,7 @@ func buildAmendBody(order pendingOrderDetails, marketCode string, usdRate float6
 		"market":                 marketCode,
 		"currencyMode":           "KRW",
 		"tradeType":              order.TradeType,
-		"price":                  targetPriceUSD,
+		"price":                  priceValue,
 		"quantity":               targetQty,
 		"orderAmount":            0,
 		"orderPriceType":         order.OrderPriceTypeCode,
@@ -860,12 +987,13 @@ func buildPlaceBody(productCode, marketCode string, intent orderintent.PlaceInte
 		priceValue = intent.Price
 		quantityValue = intent.Quantity
 	case intent.Market == "us" && intent.CurrencyMode == "USD":
-		// US limit + USD input: price field carries USD as-is.
-		priceValue = round2(intent.Price)
+		// US limit + USD input: price field carries USD rounded to tick
+		// precision (4dp below $1, 2dp at or above).
+		priceValue = roundUSDPrice(intent.Price)
 		quantityValue = intent.Quantity
 	default:
 		// US limit + KRW input: convert to USD using server-provided rate.
-		priceValue = round2(intent.Price / meta.ExchangeRate)
+		priceValue = roundUSDPrice(intent.Price / meta.ExchangeRate)
 		quantityValue = intent.Quantity
 	}
 
@@ -914,248 +1042,17 @@ func buildPlaceBody(productCode, marketCode string, intent orderintent.PlaceInte
 	return json.Marshal(payload)
 }
 
-func round2(value float64) float64 {
+// roundUSDPrice rounds a USD wire price to the venue tick precision: 4 decimals
+// below $1, 2 decimals at or above (nearest, half away from zero). The old
+// round2 truncated sub-$1 quotes to cents — e.g. a captured 700/1472.8 order
+// went out as 0.48 instead of the browser's 0.4753 (issue #4).
+func roundUSDPrice(value float64) float64 {
+	if value < 1 {
+		return math.Round(value*10000) / 10000
+	}
 	return math.Round(value*100) / 100
 }
 
 func equalFloat(a, b float64) bool {
 	return math.Abs(a-b) < 0.000001
-}
-
-func (c *Client) reconcilePlacedOrder(ctx context.Context, productCode, symbol, market string, expectedPriceKRW, expectedQty float64, startedAt time.Time) (tradingflow.MutationResult, error) {
-	completedEarliest := startedAt.Add(-mutationCompletedLookback)
-	for attempt := 0; attempt < mutationReconcileAttempts; attempt++ {
-		if order, err := c.findMatchingPendingOrder(ctx, productCode, symbol, expectedPriceKRW, expectedQty, ""); err != nil {
-			return tradingflow.MutationResult{}, err
-		} else if order != nil {
-			return tradingflow.MutationResult{
-				Kind:      "place",
-				Status:    "accepted_pending",
-				OrderID:   order.ID,
-				Symbol:    symbol,
-				Market:    market,
-				Quantity:  order.Quantity,
-				Price:     order.Price,
-				OrderDate: order.OrderDate,
-			}, nil
-		}
-
-		if order, err := c.findMatchingCompletedOrder(ctx, market, productCode, symbol, expectedPriceKRW, expectedQty, completedEarliest, true, nil); err != nil {
-			return tradingflow.MutationResult{}, err
-		} else if order != nil {
-			return tradingflow.MutationResult{
-				Kind:                  "place",
-				Status:                "filled_completed",
-				OrderID:               order.ID,
-				Symbol:                symbol,
-				Market:                market,
-				Quantity:              order.Quantity,
-				FilledQuantity:        order.FilledQuantity,
-				Price:                 order.Price,
-				AverageExecutionPrice: order.AverageExecutionPrice,
-				OrderDate:             order.OrderDate,
-			}, nil
-		}
-
-		if attempt < mutationReconcileAttempts-1 {
-			if err := waitForNextMutationCheck(ctx); err != nil {
-				return tradingflow.MutationResult{}, err
-			}
-		}
-	}
-
-	return tradingflow.MutationResult{
-		Kind:     "place",
-		Status:   "unknown",
-		Symbol:   symbol,
-		Market:   market,
-		Quantity: expectedQty,
-		Price:    expectedPriceKRW,
-		Warnings: []string{"Broker accepted the request but the final state was not visible in pending or completed history yet."},
-	}, nil
-}
-
-func (c *Client) reconcileAmendedOrder(ctx context.Context, originalOrderID, productCode, symbol, market string, expectedPriceKRW, expectedQty float64, startedAt time.Time) (tradingflow.MutationResult, error) {
-	completedEarliest := startedAt.Add(-mutationCompletedLookback)
-	for attempt := 0; attempt < mutationReconcileAttempts; attempt++ {
-		if order, err := c.findMatchingPendingOrder(ctx, productCode, symbol, expectedPriceKRW, expectedQty, originalOrderID); err != nil {
-			return tradingflow.MutationResult{}, err
-		} else if order != nil {
-			return tradingflow.MutationResult{
-				Kind:            "amend",
-				Status:          "amended_pending",
-				OrderID:         order.ID,
-				OriginalOrderID: originalOrderID,
-				CurrentOrderID:  order.ID,
-				Symbol:          symbol,
-				Market:          market,
-				Quantity:        order.Quantity,
-				Price:           order.Price,
-				OrderDate:       order.OrderDate,
-			}, nil
-		}
-
-		if order, err := c.findMatchingCompletedOrder(ctx, market, productCode, symbol, expectedPriceKRW, expectedQty, completedEarliest, false, nil); err != nil {
-			return tradingflow.MutationResult{}, err
-		} else if order != nil {
-			return tradingflow.MutationResult{
-				Kind:                  "amend",
-				Status:                "amended_completed",
-				OrderID:               order.ID,
-				OriginalOrderID:       originalOrderID,
-				CurrentOrderID:        order.ID,
-				Symbol:                symbol,
-				Market:                market,
-				Quantity:              order.Quantity,
-				FilledQuantity:        order.FilledQuantity,
-				Price:                 order.Price,
-				AverageExecutionPrice: order.AverageExecutionPrice,
-				OrderDate:             order.OrderDate,
-			}, nil
-		}
-
-		if attempt < mutationReconcileAttempts-1 {
-			if err := waitForNextMutationCheck(ctx); err != nil {
-				return tradingflow.MutationResult{}, err
-			}
-		}
-	}
-
-	return tradingflow.MutationResult{
-		Kind:            "amend",
-		Status:          "unknown",
-		OriginalOrderID: originalOrderID,
-		Symbol:          symbol,
-		Market:          "us",
-		Quantity:        expectedQty,
-		Price:           expectedPriceKRW,
-		Warnings:        []string{"Broker accepted the amend request but the surviving order state is not yet visible."},
-	}, nil
-}
-
-func (c *Client) reconcileCanceledOrder(ctx context.Context, originalOrderID, productCode, symbol, market string, expectedPriceKRW, expectedQty float64, startedAt time.Time) (tradingflow.MutationResult, error) {
-	completedEarliest := startedAt.Add(-mutationCompletedLookback)
-	for attempt := 0; attempt < mutationReconcileAttempts; attempt++ {
-		stillPending, err := c.HasPendingOrder(ctx, originalOrderID)
-		if err != nil {
-			return tradingflow.MutationResult{}, err
-		}
-		if !stillPending {
-			if order, err := c.findMatchingCompletedOrder(ctx, market, productCode, symbol, expectedPriceKRW, expectedQty, completedEarliest, false, func(order domain.Order) bool {
-				return orderStatusLooksCanceled(order.Status)
-			}); err != nil {
-				return tradingflow.MutationResult{}, err
-			} else if order != nil {
-				result := tradingflow.MutationResult{
-					Kind:      "cancel",
-					Status:    "canceled",
-					OrderID:   order.ID,
-					Symbol:    symbol,
-					Market:    market,
-					Quantity:  order.Quantity,
-					Price:     order.Price,
-					OrderDate: order.OrderDate,
-				}
-				if order.ID != originalOrderID {
-					result.OriginalOrderID = originalOrderID
-					result.CurrentOrderID = order.ID
-				}
-				return result, nil
-			}
-
-			if attempt == mutationReconcileAttempts-1 {
-				return tradingflow.MutationResult{
-					Kind:            "cancel",
-					Status:          "canceled",
-					OrderID:         originalOrderID,
-					OriginalOrderID: originalOrderID,
-					Symbol:          symbol,
-					Market:          market,
-					Quantity:        expectedQty,
-					Price:           expectedPriceKRW,
-					Warnings:        []string{"Pending order disappeared, but the canceled completed-history row is not visible yet."},
-				}, nil
-			}
-		}
-
-		if attempt < mutationReconcileAttempts-1 {
-			if err := waitForNextMutationCheck(ctx); err != nil {
-				return tradingflow.MutationResult{}, err
-			}
-		}
-	}
-
-	return tradingflow.MutationResult{}, tradingflow.ErrCancelStillPending
-}
-
-func (c *Client) findMatchingPendingOrder(ctx context.Context, productCode, symbol string, expectedPriceKRW, expectedQty float64, excludeID string) (*domain.Order, error) {
-	orders, err := c.ListPendingOrders(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, order := range orders {
-		if excludeID != "" && (order.ID == excludeID || orderMatchesID(order.Raw, excludeID)) {
-			continue
-		}
-		if !matchesOrderSymbol(order, productCode, symbol) {
-			continue
-		}
-		if equalFloat(order.Price, expectedPriceKRW) && equalFloat(order.Quantity, expectedQty) {
-			orderCopy := order
-			return &orderCopy, nil
-		}
-	}
-	return nil, nil
-}
-
-func (c *Client) findMatchingCompletedOrder(ctx context.Context, market, productCode, symbol string, expectedPriceKRW, expectedQty float64, earliestSubmittedAt time.Time, requireFilled bool, predicate func(domain.Order) bool) (*domain.Order, error) {
-	orders, err := c.ListCompletedOrders(ctx, market)
-	if err != nil {
-		return nil, err
-	}
-	for _, order := range orders {
-		if !earliestSubmittedAt.IsZero() {
-			if order.SubmittedAt != nil {
-				if order.SubmittedAt.Before(earliestSubmittedAt) {
-					continue
-				}
-			} else if order.OrderDate != earliestSubmittedAt.Format("2006-01-02") {
-				continue
-			}
-		}
-		if !matchesOrderSymbol(order, productCode, symbol) {
-			continue
-		}
-		if requireFilled && order.Status != "체결완료" {
-			continue
-		}
-		if predicate != nil && !predicate(order) {
-			continue
-		}
-		if equalFloat(order.Price, expectedPriceKRW) && (equalFloat(order.Quantity, expectedQty) || equalFloat(order.FilledQuantity, expectedQty)) {
-			orderCopy := order
-			return &orderCopy, nil
-		}
-	}
-	return nil, nil
-}
-
-func matchesOrderSymbol(order domain.Order, productCode, symbol string) bool {
-	return strings.EqualFold(order.Symbol, productCode) || strings.EqualFold(order.Symbol, symbol)
-}
-
-func orderStatusLooksCanceled(status string) bool {
-	return strings.Contains(strings.TrimSpace(status), "취소")
-}
-
-func waitForNextMutationCheck(ctx context.Context) error {
-	timer := time.NewTimer(mutationReconcileInterval)
-	defer timer.Stop()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }

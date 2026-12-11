@@ -33,6 +33,8 @@ import (
 
 type rootOptions struct {
 	outputFormat string
+	fields       []string
+	compact      bool
 	configDir    string
 	sessionFile  string
 	backend      string // --backend flag: overrides cfg.OpenAPI.Prefer for this run
@@ -61,9 +63,33 @@ func newRootCmd() *cobra.Command {
 		Long:         i18n.T("root.long"),
 		SilenceUsage: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if len(opts.fields) > 0 || opts.compact {
+				for current := cmd; current != nil; current = current.Parent() {
+					if current.Name() == "mcp" || current.Name() == "push" || current.Name() == "stream" {
+						return fmt.Errorf("--fields and --compact apply to one-shot JSON output, not %s", current.Name())
+					}
+				}
+				settings := output.JSONOptions{Fields: opts.fields, Compact: opts.compact}
+				if err := settings.Validate(); err != nil {
+					return err
+				}
+				selectedFormat, parseErr := output.ParseFormat(opts.outputFormat)
+				if parseErr != nil {
+					return parseErr
+				}
+				if cmd.Flags().Changed("output") && selectedFormat != output.FormatJSON {
+					return fmt.Errorf("--fields and --compact require --output json")
+				}
+				opts.outputFormat = "json"
+				cmd.SetOut(output.WithJSONOptions(cmd.OutOrStdout(), settings))
+			}
 			format, err := output.ParseFormat(opts.outputFormat)
 			if err != nil {
 				return err
+			}
+			if cmd.Parent() != nil && cmd.Parent().Name() == "history" && cmd.Name() != "sync" {
+				opts.outputFormat = string(format)
+				return nil
 			}
 			if feature := commandExperiment(cmd); feature != "" {
 				enabled, err := experimentEnabled(opts, feature)
@@ -113,6 +139,9 @@ func newRootCmd() *cobra.Command {
 			return nil
 		},
 		PersistentPostRun: func(cmd *cobra.Command, _ []string) {
+			if cmd.Parent() != nil && cmd.Parent().Name() == "history" && cmd.Name() != "sync" {
+				return
+			}
 			writeUpdateNoticeIfNeeded(cmd.Context(), cmd.ErrOrStderr(), opts)
 		},
 	}
@@ -142,6 +171,8 @@ func newRootCmd() *cobra.Command {
 		"Override routing backend for this run: auto|wts|openapi",
 	)
 	cmd.PersistentFlags().String("lang", "", "UI language for help, prompts, and table output: en|ko (also TOSSCTL_LANG / LANG)")
+	cmd.PersistentFlags().StringSliceVar(&opts.fields, "fields", nil, "Select JSON fields (comma-separated dotted paths; arrays keep their shape; implies JSON)")
+	cmd.PersistentFlags().BoolVar(&opts.compact, "compact", false, "Emit JSON without indentation, preserving all selected fields (implies JSON)")
 
 	paperCmd := newPaperCmd(opts)
 	cmd.AddCommand(
@@ -154,6 +185,7 @@ func newRootCmd() *cobra.Command {
 		newOpenAPICmd(opts),
 		newAccountCmd(opts),
 		newPortfolioCmd(opts),
+		newHistoryCmd(opts),
 		newBankingCmd(opts),
 		newLendingCmd(opts),
 		newAccumulateCmd(opts),
@@ -165,6 +197,7 @@ func newRootCmd() *cobra.Command {
 		newQuoteCmd(opts),
 		newSearchCmd(opts),
 		newMarketCmd(opts),
+		newSectorCmd(opts),
 		newCommunityCmd(opts),
 		newOrderCmd(opts),
 		paperCmd,
@@ -175,6 +208,7 @@ func newRootCmd() *cobra.Command {
 		newMonitorCmd(opts),
 		newMCPCmd(opts),
 		newOpsCmd(opts),
+		newSkillCmd(opts),
 	)
 
 	// Experimental commands remain addressable so an opted-out invocation can
@@ -262,14 +296,16 @@ func resolveSessionFile(opts *rootOptions) string {
 func authSnapshot(sess *session.Session, off *official.Client, tokenFile string) ops.AuthStatus {
 	var status ops.AuthStatus
 	if sess != nil {
-		status.WTS.Connected = true
 		// The server-side expiry is authoritative when Toss told us one; the
-		// cookie's own expiry is the fallback.
+		// cookie's own expiry is the fallback. A known-expired session is
+		// NOT connected — previously any stored session claimed Connected
+		// regardless of expiry.
 		if sess.ServerExpiresAt != nil {
 			status.WTS.ExpiresAt = sess.ServerExpiresAt
 		} else {
 			status.WTS.ExpiresAt = sess.ExpiresAt
 		}
+		status.WTS.Connected = status.WTS.ExpiresAt == nil || time.Now().Before(*status.WTS.ExpiresAt)
 	}
 	if off != nil {
 		status.Official.Connected = true
@@ -438,7 +474,7 @@ func writeUpdateNoticeIfNeeded(ctx context.Context, stderr io.Writer, opts *root
 	configFile, _ := configFilePath(opts)
 	fmt.Fprintf(
 		stderr,
-		"\n✨ tossctl %s available (current %s) — %s\n   Disable: set update_check.enabled=false in %s\n",
+		i18n.T("update.notice"),
 		latest,
 		version.Version,
 		updateActionHint(version.Version),
@@ -455,15 +491,15 @@ func writeUpdateNoticeIfNeeded(ctx context.Context, stderr io.Writer, opts *root
 func updateActionHint(currentVersion string) string {
 	execPath, err := os.Executable()
 	if err != nil {
-		return "`tossctl update` or " + version.ReleasesLatestURL
+		return "`tossctl update` " + i18n.T("update.or") + " " + version.ReleasesLatestURL
 	}
 	if resolved, err := filepath.EvalSymlinks(execPath); err == nil {
 		execPath = resolved
 	}
 	if selfupdate.DetectInstallMethod(execPath, currentVersion) == selfupdate.MethodHomebrew {
-		return "`brew upgrade tossctl` or " + version.ReleasesLatestURL
+		return "`brew upgrade tossctl` " + i18n.T("update.or") + " " + version.ReleasesLatestURL
 	}
-	return "`tossctl update` or " + version.ReleasesLatestURL
+	return "`tossctl update` " + i18n.T("update.or") + " " + version.ReleasesLatestURL
 }
 
 // newUpdateChecker constructs an updatecheck.Checker honoring update_check
@@ -492,7 +528,7 @@ func resolveUpdateCachePath(opts *rootOptions) (string, error) {
 	}
 	cacheDir := paths.CacheDir
 	if opts.configDir != "" {
-		cacheDir = opts.configDir
+		cacheDir = filepath.Join(opts.configDir, "cache")
 	}
 	return filepath.Join(cacheDir, "update-check.json"), nil
 }
@@ -567,6 +603,10 @@ func newAppContext(opts *rootOptions) (*appContext, error) {
 		paths.ConfigFile = filepath.Join(opts.configDir, "config.json")
 		paths.SessionFile = filepath.Join(opts.configDir, "session.json")
 		paths.LineageFile = filepath.Join(opts.configDir, "trading-lineage.json")
+		// Everything derived from the cache (auth storage-state, update-check
+		// state, doctor orphan scan) must live under the override too, or
+		// concurrent per-account --config-dir runs share and trample it.
+		paths.CacheDir = filepath.Join(opts.configDir, "cache")
 	}
 
 	if opts.sessionFile != "" {
@@ -607,7 +647,7 @@ func newAppContext(opts *rootOptions) (*appContext, error) {
 
 	var off *official.Client
 	if creds != nil && cfg.OpenAPI.Enabled && prefer != routing.WTS {
-		off = official.New(*creds, tokenFile)
+		off = official.New(*creds, tokenFile, official.WithAccountSeq(cfg.OpenAPI.AccountSeq))
 	}
 
 	h := hybrid.New(wtsClient, off, hybrid.Policy{Prefer: prefer, Fallback: cfg.OpenAPI.Fallback}, os.Stderr)

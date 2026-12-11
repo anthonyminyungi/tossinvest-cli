@@ -16,6 +16,7 @@ import (
 	"github.com/JungHoonGhae/tossinvest-cli/internal/domain"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/official"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/orderintent"
+	"github.com/JungHoonGhae/tossinvest-cli/internal/session"
 )
 
 // route is the keystone: it decides official-vs-WTS and emits a fallback notice
@@ -51,6 +52,17 @@ func TestRouteFallsBackOnServerError(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "falling back") {
 		t.Fatalf("missing fallback notice on stderr; got %q", buf.String())
+	}
+}
+
+func TestRouteFallbackWithNilWriter(t *testing.T) {
+	c := &Client{off: &official.Client{}, pol: Policy{Fallback: true}}
+	wtsCalls := 0
+	got, err := route(c,
+		func() (string, error) { return "", official.ErrServer },
+		func() (string, error) { wtsCalls++; return "wts", nil })
+	if err != nil || got != "wts" || wtsCalls != 1 {
+		t.Fatalf("fallback = %q, %v; WTS calls = %d", got, err, wtsCalls)
 	}
 }
 
@@ -193,9 +205,12 @@ func assertOfficialOnlyUnavailable(t *testing.T, c *Client) {
 			return err
 		}},
 		{"ModifyConditionalOrder", func() error {
-			return c.ModifyConditionalOrder(ctx, orderintent.ConditionalModifyIntent{ID: "co-1", ConditionalShape: orderintent.ConditionalShape{Type: "SINGLE"}})
+			_, err := c.ModifyConditionalOrder(ctx, orderintent.ConditionalModifyIntent{ID: "co-1", ConditionalShape: orderintent.ConditionalShape{Type: "SINGLE"}})
+			return err
 		}},
 		{"Supply", func() error { _, err := c.Supply(ctx, "005930", domain.SupplyInvestor, 0, ""); return err }},
+		{"InvestorTradingRankings", func() error { _, err := c.InvestorTradingRankings(ctx, 0); return err }},
+		{"TransactionLedger", func() error { _, err := c.TransactionLedger(ctx, official.TransactionsFilter{}); return err }},
 		{"ListStocks", func() error { _, err := c.ListStocks(ctx, "KOSPI", "", "", false); return err }},
 	}
 	for _, tc := range calls {
@@ -224,6 +239,11 @@ func TestNewOfficialOnlyReadsDelegateToOfficial(t *testing.T) {
 				t.Errorf("symbols query = %q, want AAPL,005930", got)
 			}
 			_, _ = io.WriteString(w, `{"result":[{"symbol":"AAPL","name":"애플","englishName":"Apple Inc.","isinCode":"US0378331005","market":"NASDAQ","securityType":"STOCK","isCommonShare":true,"status":"ACTIVE","currency":"USD","sharesOutstanding":"14702703000"}]}`)
+		case "/api/v1/transactions":
+			if got := r.Header.Get("X-Tossinvest-Account"); got != "7" {
+				t.Errorf("account header = %q, want 7", got)
+			}
+			_, _ = io.WriteString(w, `{"result":{"transactions":[{"transactionType":"DEPOSIT","isCancellation":false,"settled":true,"settlementDate":"2026-09-01","transactionTime":"2026-09-01T10:00:00+09:00","marketCountry":"KR","currency":"KRW","assetClass":null,"symbol":null,"isinCode":null,"quantity":null,"filledPrice":null,"amount":"10000","commission":"0","tax":"0","netAmount":"10000","exchangeRate":null}],"nextCursor":null,"hasNext":false}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -250,6 +270,10 @@ func TestNewOfficialOnlyReadsDelegateToOfficial(t *testing.T) {
 	stocks, err := c.Stocks(context.Background(), []string{"AAPL", "005930"})
 	if err != nil || len(stocks) != 1 || stocks[0].ISINCode != "US0378331005" {
 		t.Fatalf("Stocks delegation = %+v, %v", stocks, err)
+	}
+	ledger, err := c.TransactionLedger(context.Background(), official.TransactionsFilter{})
+	if err != nil || len(ledger.Transactions) != 1 || ledger.Transactions[0].TransactionType != "DEPOSIT" {
+		t.Fatalf("TransactionLedger delegation = %+v, %v", ledger, err)
 	}
 }
 
@@ -358,5 +382,179 @@ func TestSupplyWithoutOfficialKey(t *testing.T) {
 	c := &Client{pol: Policy{Prefer: "auto"}, stderr: io.Discard}
 	if _, err := c.Supply(context.Background(), "005930", domain.SupplyShort, 0, ""); err == nil {
 		t.Fatal("want error without official credentials")
+	}
+}
+
+func TestModifyConditionalOrderExplainsModifyRestricted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/token":
+			_, _ = io.WriteString(w, `{"access_token":"AT","expires_in":3600,"token_type":"Bearer"}`)
+		case "/api/v1/conditional-orders/co-1/modify":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = io.WriteString(w, `{"error":{"code":"modify-restricted","message":"해당 주문은 정정할 수 없습니다.","requestId":"req-1"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	off := official.New(
+		official.Credentials{APIKey: "k", SecretKey: "s"},
+		filepath.Join(t.TempDir(), "token.json"),
+		official.WithBaseURL(srv.URL),
+		official.WithHTTPClient(srv.Client()),
+		official.WithAccountSeq(7),
+	)
+	c := New(nil, off, Policy{Prefer: "auto"}, nil)
+
+	_, err := c.ModifyConditionalOrder(context.Background(), orderintent.ConditionalModifyIntent{ID: "co-1", ConditionalShape: orderintent.ConditionalShape{Type: "SINGLE"}})
+	var apiErr *official.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != 422 {
+		t.Fatalf("want wrapped 422 APIError, got %v", err)
+	}
+	for _, want := range []string{"WATCHING or PAUSED", "order conditional get co-1", "does NOT cancel"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
+		}
+	}
+}
+
+// TestOfficialSupportedChart guards issue #9: the official candles endpoint
+// serves only 1m/1d up to 200 bars. Anything else must go straight to WTS —
+// the official 400 is a domain error with no fallback.
+func TestOfficialSupportedChart(t *testing.T) {
+	cases := []struct {
+		interval string
+		count    int
+		want     bool
+	}{
+		{"1m", 30, true},
+		{"1d", 200, true},
+		{"1m", 0, true}, // 0 means server default: within cap
+		{"3m", 30, false},
+		{"5m", 30, false},
+		{"60m", 30, false},
+		{"1m", 201, false},
+		{"1d", 1000, false},
+		{"1h", 30, false},
+		{"", 30, false},
+	}
+	for _, tc := range cases {
+		if got := officialSupportedChart(tc.interval, tc.count); got != tc.want {
+			t.Errorf("officialSupportedChart(%q, %d) = %v, want %v", tc.interval, tc.count, got, tc.want)
+		}
+	}
+}
+
+// TestGetChartSkipsOfficialForUnsupportedInterval proves a 3m request never
+// touches the official endpoint: the official mock fails the test on any hit
+// while the WTS mock serves search, stock-info, and chart data.
+func TestGetChartSkipsOfficialForUnsupportedInterval(t *testing.T) {
+	offSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("official must not be called for 3m, got %s", r.URL.Path)
+	}))
+	t.Cleanup(offSrv.Close)
+	wtsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v2/search/stocks":
+			_, _ = w.Write([]byte(`{"result":{"stocks":[{"stockCode":"US20220809012","stockName":"TSLL"}]}}`))
+		case r.URL.Path == "/api/v2/stock-infos/US20220809012":
+			_, _ = w.Write([]byte(`{"result":{"symbol":"TSLL","name":"TSLL","currency":"USD","status":"N","market":{"code":"NSQ","displayName":"NASDAQ"}}}`))
+		case r.URL.Path == "/api/v1/c-chart/us-s/US20220809012/min:3":
+			_, _ = w.Write([]byte(`{"result":{"code":"US20220809012","exchange":"NSQ","candles":[{"dt":"2026-03-11T09:30:00+09:00","base":14.4,"open":14.4,"high":14.5,"low":14.3,"close":14.45,"volume":1000}]}}`))
+		default:
+			t.Fatalf("unexpected WTS request: %s", r.URL.Path)
+		}
+	}))
+	t.Cleanup(wtsSrv.Close)
+
+	off := official.New(official.Credentials{APIKey: "k", SecretKey: "s"},
+		filepath.Join(t.TempDir(), "t.json"),
+		official.WithBaseURL(offSrv.URL), official.WithHTTPClient(offSrv.Client()))
+	wts := client.New(client.Config{HTTPClient: wtsSrv.Client(),
+		APIBaseURL: wtsSrv.URL, InfoBaseURL: wtsSrv.URL, CertBaseURL: wtsSrv.URL,
+		Session: &session.Session{Cookies: map[string]string{"SESSION": "x"},
+			Headers: map[string]string{"App-Version": "test"},
+			Storage: map[string]string{"localStorage:qr-tabId": "tab"}}})
+	h := New(wts, off, Policy{Prefer: "auto", Fallback: true}, io.Discard)
+
+	chart, err := h.GetChart(context.Background(), "AAPL", "3m", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chart.Candles) != 1 || chart.Interval != "3m" || chart.Symbol != "TSLL" {
+		t.Fatalf("unexpected WTS chart: %+v", chart)
+	}
+}
+
+// TestGetChartUsesOfficialForSupportedInterval proves 1m still prefers the
+// official endpoint (adjusted like the WTS path) when credentials exist.
+func TestGetChartUsesOfficialForSupportedInterval(t *testing.T) {
+	offSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/token":
+			_, _ = w.Write([]byte(`{"access_token":"AT","expires_in":3600,"token_type":"Bearer"}`))
+		case "/api/v1/candles":
+			if got := r.URL.Query().Get("adjusted"); got != "true" {
+				t.Fatalf("official chart must request adjusted candles, got adjusted=%q", got)
+			}
+			_, _ = w.Write([]byte(`{"result":{"candles":[{"timestamp":"2026-03-11T09:31:00+09:00","openPrice":"100","highPrice":"101","lowPrice":"99","closePrice":"100.5","volume":"10","currency":"USD"}],"nextBefore":""}}`))
+		default:
+			t.Fatalf("unexpected official request: %s", r.URL.Path)
+		}
+	}))
+	t.Cleanup(offSrv.Close)
+	wtsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("WTS must not be called for supported 1m, got %s", r.URL.Path)
+	}))
+	t.Cleanup(wtsSrv.Close)
+
+	off := official.New(official.Credentials{APIKey: "k", SecretKey: "s"},
+		filepath.Join(t.TempDir(), "t.json"),
+		official.WithBaseURL(offSrv.URL), official.WithHTTPClient(offSrv.Client()))
+	wts := client.New(client.Config{HTTPClient: wtsSrv.Client(),
+		APIBaseURL: wtsSrv.URL, InfoBaseURL: wtsSrv.URL, CertBaseURL: wtsSrv.URL,
+		Session: &session.Session{Cookies: map[string]string{"SESSION": "x"},
+			Headers: map[string]string{"App-Version": "test"},
+			Storage: map[string]string{"localStorage:qr-tabId": "tab"}}})
+	h := New(wts, off, Policy{Prefer: "auto", Fallback: true}, io.Discard)
+
+	chart, err := h.GetChart(context.Background(), "AAPL", "1m", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chart.Candles) != 1 || chart.Interval != "1m" {
+		t.Fatalf("unexpected official chart: %+v", chart)
+	}
+}
+
+func TestRouteJoinsOfficialAndWTSFailures(t *testing.T) {
+	c := &Client{off: &official.Client{}, pol: Policy{Fallback: true}}
+	wtsErr := errors.New("wts: no session")
+	_, err := route(c,
+		func() (string, error) { return "", official.ErrServer },
+		func() (string, error) { return "", wtsErr })
+	if err == nil {
+		t.Fatal("expected joined error when both paths fail")
+	}
+	// The original cause must survive: callers matching ErrServer (or
+	// logging the WTS side) see both, not just ErrNoSession.
+	if !errors.Is(err, official.ErrServer) {
+		t.Fatalf("joined error lost the official cause: %v", err)
+	}
+	if !strings.Contains(err.Error(), wtsErr.Error()) {
+		t.Fatalf("joined error lost the WTS side: %v", err)
+	}
+}
+
+func TestRouteDoesNotFallbackOnCancellation(t *testing.T) {
+	c := &Client{off: &official.Client{}, pol: Policy{Fallback: true}}
+	canceled := errors.Join(official.ErrTransport, context.Canceled)
+	_, err := route(c,
+		func() (string, error) { return "", canceled },
+		func() (string, error) { t.Fatal("wts must not be called on cancellation"); return "", nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation must propagate, got: %v", err)
 	}
 }

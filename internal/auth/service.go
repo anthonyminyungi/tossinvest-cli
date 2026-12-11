@@ -19,6 +19,17 @@ type LoginConfig struct {
 	StorageStatePath string
 	Headless         bool
 	QROutputPath     string
+	// Phone switches the helper to phone-number login (Toss app approval
+	// push). Its fields reach the helper only through the environment.
+	Phone *PhoneLogin
+}
+
+// PhoneLogin is the identity the Toss sign-in form asks for. Never persisted
+// or logged: it is handed to the helper process and dropped.
+type PhoneLogin struct {
+	Name   string
+	Birth  string // YYMMDD
+	Number string // 010XXXXXXXX
 }
 
 type Options struct {
@@ -74,6 +85,9 @@ func DefaultLoginConfig(cacheDir string) LoginConfig {
 	}
 
 	helperDir := os.Getenv("TOSSCTL_AUTH_HELPER_DIR")
+	// An explicit TOSSCTL_AUTH_HELPER_DIR is honored as-is (even relative):
+	// the user asked for that directory. The default resolution never yields
+	// a CWD-relative path (see resolveDefaultHelperDir).
 	if helperDir == "" {
 		helperDir = resolveDefaultHelperDir()
 	}
@@ -167,8 +181,15 @@ func exeDirs() []string {
 	return dirs
 }
 
+// resolveDefaultHelperDir picks the auth-helper directory when
+// TOSSCTL_AUTH_HELPER_DIR is unset. Every candidate is anchored at the
+// running binary — never at the current working directory: a bare
+// "auth-helper" CWD candidate would let any directory the user (or their
+// agent) happens to cd into supply the code that handles login cookies.
+// Developers running from a source checkout export TOSSCTL_AUTH_HELPER_DIR
+// explicitly instead.
 func resolveDefaultHelperDir() string {
-	candidates := []string{"auth-helper"}
+	var candidates []string
 
 	for _, exeDir := range exeDirs() {
 		candidates = append(candidates,
@@ -189,7 +210,13 @@ func resolveDefaultHelperDir() string {
 		}
 	}
 
-	return candidates[0]
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	// os.Executable failed: no anchor to resolve against. Refuse with an
+	// empty dir (the runner errors clearly) rather than falling back to a
+	// CWD-relative path.
+	return ""
 }
 
 func NewService(store session.Store, sessionFile string, opts Options) *Service {
@@ -212,6 +239,19 @@ func NewService(store session.Store, sessionFile string, opts Options) *Service 
 		extensionRunner: opts.ExtensionRunner,
 		pollInterval:    pollInterval,
 	}
+}
+
+// refreshAndSave reloads the session and applies update before persisting, so
+// a concurrent login/logout between our read and our write neither clobbers
+// fresh cookies nor resurrects a cleared session. A missing session (e.g. a
+// concurrent logout) is an error here: callers must not recreate it.
+func (s *Service) refreshAndSave(ctx context.Context, update func(*session.Session)) error {
+	fresh, err := s.store.Load(ctx)
+	if err != nil {
+		return err
+	}
+	update(fresh)
+	return s.store.Save(ctx, fresh)
 }
 
 func (s *Service) Login(ctx context.Context) (*session.Session, error) {
@@ -290,8 +330,12 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 
 		if expiredAt, err := s.validator.GetServerExpiredAt(ctx); err == nil {
 			status.ServerExpiresAt = &expiredAt
-			sess.ServerExpiresAt = &expiredAt
-			_ = s.store.Save(ctx, sess) // best-effort persist; non-fatal on save error
+			// Best-effort persist; non-fatal on save error. The merge keeps
+			// cookies saved by a concurrent login and skips entirely when a
+			// concurrent logout cleared the file.
+			_ = s.refreshAndSave(ctx, func(fresh *session.Session) {
+				fresh.ServerExpiresAt = &expiredAt
+			})
 		}
 	}
 

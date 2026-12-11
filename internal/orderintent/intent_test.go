@@ -1,6 +1,10 @@
 package orderintent
 
-import "testing"
+import (
+	"math"
+	"strings"
+	"testing"
+)
 
 func TestNormalizePlace(t *testing.T) {
 	intent, err := NormalizePlace(PlaceInput{
@@ -191,5 +195,63 @@ func TestConfirmTokenIsDeterministic(t *testing.T) {
 	second := ConfirmToken(canonical)
 	if first != second {
 		t.Fatalf("expected stable token, got %q and %q", first, second)
+	}
+}
+func TestNormalizePlaceRejectsNonFiniteNumbers(t *testing.T) {
+	nan := math.NaN()
+	inf := math.Inf(1)
+	cases := []PlaceInput{
+		{Symbol: "AAPL", Side: "buy", Quantity: nan, Price: 10},
+		{Symbol: "AAPL", Side: "buy", Quantity: inf, Price: 10},
+		{Symbol: "AAPL", Side: "buy", Quantity: 1, Price: nan},
+		{Symbol: "AAPL", Side: "buy", Quantity: 1, Price: inf},
+		{Symbol: "AAPL", Side: "buy", Quantity: 1.5, Price: 10},
+		{Symbol: "AAPL", Side: "buy", Amount: nan, Fractional: true},
+		{Symbol: "TSLL", Side: "buy", OrderType: "limit", Fractional: true, Amount: 10000},
+	}
+	for i, in := range cases {
+		if _, err := NormalizePlace(in); err == nil {
+			t.Fatalf("case %d (%+v) must be rejected", i, in)
+		}
+	}
+}
+
+func TestNormalizePlaceFractionalDefaultsToMarket(t *testing.T) {
+	// Omitted type keeps the historical behavior (market); only an
+	// explicit limit is rejected.
+	intent, err := NormalizePlace(PlaceInput{Symbol: "TSLL", Side: "buy", Amount: 10000, Fractional: true})
+	if err != nil {
+		t.Fatalf("omitted type with fractional must default to market: %v", err)
+	}
+	if intent.OrderType != "market" {
+		t.Fatalf("expected market, got %q", intent.OrderType)
+	}
+}
+
+// The idempotency key is caller-supplied only: without one the canonical form
+// (and so every existing confirm token) is unchanged, and two identical
+// orders stay two orders. With one, it is bound to the token.
+func TestPlaceClientOrderIDIsOptInAndBound(t *testing.T) {
+	in := PlaceInput{Symbol: "AAPL", Market: "us", Side: "buy", OrderType: "limit", Quantity: 1, Price: 100, CurrencyMode: "USD"}
+	plain, err := NormalizePlace(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(CanonicalPlace(plain), "client_order_id") {
+		t.Fatalf("no key given, canonical must not carry one: %s", CanonicalPlace(plain))
+	}
+	in.ClientOrderID = " retry-001 "
+	keyed, err := NormalizePlace(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keyed.ClientOrderID != "retry-001" || !strings.Contains(CanonicalPlace(keyed), "client_order_id=retry-001") {
+		t.Fatalf("key must be trimmed and bound, got %q / %s", keyed.ClientOrderID, CanonicalPlace(keyed))
+	}
+	for _, bad := range []string{"has space", "slash/no", strings.Repeat("a", 37)} {
+		in.ClientOrderID = bad
+		if _, err := NormalizePlace(in); err == nil {
+			t.Fatalf("client order id %q must be rejected", bad)
+		}
 	}
 }

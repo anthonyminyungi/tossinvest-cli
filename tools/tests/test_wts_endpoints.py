@@ -7,6 +7,8 @@
     python3 -m unittest discover -s tools/tests
 """
 
+import gzip
+import io
 import json
 import os
 import sys
@@ -394,6 +396,19 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(priority, "deferred")
         self.assertEqual(note, "no current consumer")
 
+    def test_recommendation_keeps_rejected_override(self):
+        priority, _ = W.recommendation(
+            "/api/v2/dashboard/wts/overview/tics/ranking",
+            "candidate",
+            "replaced by official sectors",
+            {"priority": "rejected"},
+        )
+        self.assertEqual(priority, "rejected")
+
+    def test_intra_firm_stock_transfer_is_excluded(self):
+        status, _ = W.classify("/api/v1/stockinout/intra-firm/histories", {})
+        self.assertEqual(status, "excluded")
+
     def test_dynamic_price_alert_delete_contract_is_curated(self):
         path = "/api/v1/user-price-alimy/{stockCode}/{currency}/{targetPrice}"
         self.assertEqual(W.CURATED_CONTRACTS[path]["method"], "DELETE")
@@ -420,6 +435,16 @@ class TestClassify(unittest.TestCase):
             ),
             "/api/v1/earning-call/events/{eventId}/info",
         )
+
+    def test_research_probe_templates_do_not_duplicate_bundle_contracts(self):
+        for concrete, template in [
+            ("/api/v1/company-events/228692/transcripts/paragraph-inferences", "/api/v1/company-events/{eventId}/transcripts/paragraph-inferences"),
+            ("/api/v2/company-events/228692/report", "/api/v2/company-events/{eventId}/report"),
+            ("/api/v1/reasoning/indices/KGG01P/detail", "/api/v1/reasoning/indices/{indexCode}/detail"),
+        ]:
+            self.assertEqual(W._probe_inventory_path(W._normalize(concrete)), template)
+            self.assertEqual(W.classify(template, {})[0], "implemented")
+        self.assertNotEqual(W.classify("/api/v1/new-watchlists/recommend/tics", {})[0], "implemented")
 
     def test_diff_reports_build_and_chunk_changes(self):
         previous = {"build_id": "old", "build_ids": ["old", "rolling"], "chunk_count": 10}
@@ -504,6 +529,7 @@ class TestClassify(unittest.TestCase):
 
     def test_fetch_retries_a_transient_failure(self):
         response = mock.Mock()
+        response.headers = {}
         response.geturl.return_value = W.BASE + "/asset.js"
         response.read.side_effect = [b"ok", b""]
         with mock.patch.object(
@@ -517,6 +543,7 @@ class TestClassify(unittest.TestCase):
 
     def test_fetch_rejects_oversized_or_cross_origin_assets(self):
         oversized = mock.Mock()
+        oversized.headers = {}
         oversized.geturl.return_value = W.BASE + "/asset.js"
         oversized.read.return_value = b"x" * (W.DISCOVERY_MAX_RESPONSE_BYTES + 1)
         with mock.patch.object(W.FETCH_OPENER, "open", return_value=oversized):
@@ -557,6 +584,7 @@ class TestClassify(unittest.TestCase):
         redirected.getcode.return_value = 302
         redirected.headers = {"Location": "/final.js"}
         final = mock.Mock()
+        final.headers = {}
         final.getcode.return_value = 200
         final.geturl.return_value = W.BASE + "/final.js"
         final.read.side_effect = [b"ok", b""]
@@ -588,6 +616,71 @@ class TestClassify(unittest.TestCase):
             budget.reserve(1)
         self.assertEqual(budget.used, 2, "downloaded-byte budget must be monotonic after failure")
 
+    def asset_response(self, payload, encoding):
+        response = mock.Mock()
+        response.getcode.return_value = 200
+        response.geturl.return_value = W.BASE + "/asset.js"
+        response.headers = {"Content-Encoding": encoding}
+        response.read.side_effect = io.BytesIO(payload).read
+        return response
+
+    def test_gzip_and_identity_produce_the_same_endpoint_inventory(self):
+        blob = triple("info", "GET", "/api/v1/example") + '// 한글'
+        for encoding, payload in [("", blob.encode()), ("identity", blob.encode()),
+                                  ("gzip", gzip.compress(blob.encode()))]:
+            with self.subTest(encoding=encoding):
+                response = self.asset_response(payload, encoding)
+                with mock.patch.object(W.FETCH_OPENER, "open", return_value=response):
+                    decoded = W.fetch("/asset.js", W.DiscoveryByteBudget())
+                self.assertEqual(decoded, blob)
+                self.assertEqual(W.derive_paths(decoded), W.derive_paths(blob))
+                response.close.assert_called_once()
+
+    def test_gzip_expansion_obeys_per_asset_and_shared_budgets(self):
+        payload = gzip.compress(b"x" * 4096)
+        for limit, budget, error in [
+            (128, W.DiscoveryByteBudget(), "byte limit"),
+            (8192, W.DiscoveryByteBudget(128), "byte budget exceeded"),
+        ]:
+            with self.subTest(error=error):
+                response = self.asset_response(payload, "gzip")
+                with mock.patch.object(W.FETCH_OPENER, "open", return_value=response), \
+                     mock.patch.object(W, "DISCOVERY_MAX_RESPONSE_BYTES", limit):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        W.fetch("/asset.js", budget)
+                response.close.assert_called_once()
+
+    def test_corrupt_gzip_and_unsupported_encoding_fail_closed(self):
+        compressed = gzip.compress(b"some bundle text")
+        for payload in (b"not gzip", compressed[:-4], compressed[:-8] + b"bad crc!"):
+            with self.subTest(payload=payload):
+                responses = [self.asset_response(payload, "gzip") for _ in range(3)]
+                with mock.patch.object(W.FETCH_OPENER, "open", side_effect=responses):
+                    with self.assertRaises(W.WTSFetchError):
+                        W.fetch("/asset.js")
+                for response in responses:
+                    response.close.assert_called_once()
+        response = self.asset_response(b"opaque", "zstd")
+        with mock.patch.object(W.FETCH_OPENER, "open", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "unsupported WTS Content-Encoding"):
+                W.fetch("/asset.js")
+        response.read.assert_not_called()
+        response.close.assert_called_once()
+        # br is supported (the CDN forces it), but a corrupt body still fails
+        # closed — with or without the decoder installed.
+        response = self.asset_response(b"opaque", "br")
+        with mock.patch.object(W.FETCH_OPENER, "open", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "brotli"):
+                W.fetch("/asset.js")
+        response.close.assert_called_once()
+
+    def test_search_and_sector_host_aliases_are_narrow(self):
+        for path in ("/api/v2/search/stocks", "/api/v1/tics/all"):
+            self.assertTrue(W.hosts_compatible(path, "wts-info-api", "wts-api"))
+            self.assertTrue(W.hosts_compatible(path, "wts-api", "wts-info-api"))
+            self.assertFalse(W.hosts_compatible(path, "wts-cert-api", "wts-api"))
+            self.assertFalse(W.hosts_compatible(path + "/other", "wts-info-api", "wts-api"))
+
     def test_collect_paths_rejects_an_exhausted_chunk_fetch(self):
         root_chunk = "/assets/v2/_next/static/chunks/root.js"
         responses = {
@@ -599,6 +692,47 @@ class TestClassify(unittest.TestCase):
         with mock.patch.object(W, "fetch", side_effect=lambda path, *_args, **_kwargs: responses.get(path, "")):
             with self.assertRaisesRegex(RuntimeError, "required WTS assets.*root.js"):
                 W.collect_paths()
+
+    def test_collect_paths_follows_the_asset_prefix_the_html_declares(self):
+        # 2026-11-07: Toss moved /assets/v2 → /assets/v3; a hard-coded prefix
+        # found zero chunks and 404ed on the manifest.
+        root_chunk = "/assets/v3/_next/static/chunks/root.js"
+        page_chunk = "/assets/v3/_next/static/chunks/page.js"
+        responses = {
+            "/": '{"buildId":"build-a"}<script src="' + root_chunk + '">',
+            "/assets/v3/_next/static/build-a/_buildManifest.js": '"chunks/page.js"',
+            root_chunk: "root",
+            page_chunk: "page",
+        }
+        requested = []
+
+        def fake_fetch(path, *_args, **_kwargs):
+            requested.append(path)
+            return responses.get(path, "")
+
+        with mock.patch.object(W, "fetch", side_effect=fake_fetch), \
+                mock.patch.object(W, "fetch_route", return_value=None), \
+                mock.patch.object(W, "EXTRA_BASES", []):
+            _, _, chunk_count, _, _ = W.collect_paths()
+        self.assertIn("/assets/v3/_next/static/build-a/_buildManifest.js", requested)
+        self.assertIn(page_chunk, requested)
+        self.assertNotIn("/assets/v2/_next/static/build-a/_buildManifest.js", requested)
+        self.assertEqual(chunk_count, 2)
+
+    def test_brotli_assets_decode_within_the_same_limits(self):
+        try:
+            import brotli
+        except ImportError:
+            self.skipTest("brotli not installed")
+        body = b'"chunks/page.js"' * 1000
+        reader = W._BrotliReader(brotli.compress(body))
+        self.assertEqual(W._read_asset_bytes(reader, "x.js", None), body)
+        bomb = W._BrotliReader(brotli.compress(b"\0" * (W.DISCOVERY_MAX_RESPONSE_BYTES + 1)))
+        with self.assertRaisesRegex(RuntimeError, "byte limit"):
+            W._read_asset_bytes(bomb, "bomb.js", None)
+        truncated = W._BrotliReader(brotli.compress(body)[:-4])
+        with self.assertRaisesRegex(RuntimeError, "brotli"):
+            W._read_asset_bytes(truncated, "cut.js", None)
 
     def test_collect_paths_rejects_root_without_build_identity(self):
         with mock.patch.object(W, "fetch", return_value='<script src="/assets/v2/_next/static/chunks/root.js">'):
@@ -639,7 +773,8 @@ class TestClassify(unittest.TestCase):
             fetched.append(path)
             return responses.get(path, "")
 
-        with mock.patch.object(W, "fetch", side_effect=fake_fetch):
+        with mock.patch.object(W, "fetch", side_effect=fake_fetch), \
+                mock.patch.object(W, "EXTRA_BASES", []):
             build_id, build_ids, chunk_count, paths, _ = W.collect_paths()
 
         self.assertEqual(build_id, "build-b")
@@ -657,6 +792,42 @@ class TestClassify(unittest.TestCase):
             "/api/v1/third-view",
         ):
             self.assertIn(path, paths)
+
+    def test_collect_paths_merges_extra_bases(self):
+        # www 와 service 를 각자 origin 으로 크롤해 양쪽 엔드포인트를 한 blob 으로
+        # 병합한다. mock fetch 는 collect_paths 가 베이스마다 설정하는 W.BASE 를 읽어
+        # 어느 사이트를 흉내낼지 고른다.
+        www_chunk = "/assets/v2/_next/static/chunks/www.js"
+        svc_chunk = "/assets/v2/_next/static/chunks/svc.js"
+        www = {
+            "/": '{"buildId":"www-b"}<script src="' + www_chunk + '">',
+            "/assets/v2/_next/static/www-b/_buildManifest.js": '""',
+            www_chunk: triple("info", "GET", "/api/v1/www-only"),
+        }
+        svc = {
+            "/": '{"buildId":"svc-b"}<script src="' + svc_chunk + '">',
+            "/assets/v2/_next/static/svc-b/_buildManifest.js": '""',
+            svc_chunk: triple("info", "GET", "/api/v1/svc-only"),
+        }
+
+        def fake_fetch(path, *_args, **_kwargs):
+            # Exact-match the base (not a substring check) so this stays a clean
+            # host comparison, not URL-substring sanitization.
+            table = svc if W.BASE == "https://service.tossinvest.com" else www
+            return table.get(path, "")
+
+        with mock.patch.object(W, "fetch", side_effect=fake_fetch), \
+                mock.patch.object(W, "fetch_route", return_value=None), \
+                mock.patch.object(W, "EXTRA_BASES", ["https://service.tossinvest.com"]):
+            build_id, build_ids, chunk_count, paths, _ = W.collect_paths()
+
+        self.assertEqual(build_id, "www-b", "primary build id is the first base")
+        self.assertEqual(set(build_ids), {"www-b", "svc-b"})
+        self.assertEqual(chunk_count, 2, "one chunk from each base, summed")
+        self.assertIn("/api/v1/www-only", paths)
+        self.assertIn("/api/v1/svc-only", paths)
+        # 크롤 후 전역 BASE 는 원복돼야 한다(다른 테스트 오염 방지).
+        self.assertEqual(W.BASE, "https://www.tossinvest.com")
 
     def test_discovery_budget_fails_closed_with_frontier_counts(self):
         with self.assertRaisesRegex(RuntimeError, r"routes=2001>2000"):
@@ -702,6 +873,83 @@ class TestClassify(unittest.TestCase):
     def test_unknown_path_is_candidate(self):
         status, _ = W.classify("/api/v1/brand-new-thing", {})
         self.assertEqual(status, "candidate")
+
+    def test_order_history_versions_and_siblings_require_their_own_implementation(self):
+        for path in [
+            "/api/v1/trading/orders/histories/all/pending",
+            "/api/v2/trading/my-orders/markets/kr/by-date/completed",
+            "/api/v2/trading/my-orders/markets/us/by-date/completed",
+            "/api/v2/trading/my-orders/markets/{market}/by-date/completed",
+            "/api/v2/trading/my-orders/markets/{param}/by-date/completed",
+            "/api/v3/trading/my-orders/completed",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(W.classify(path, {})[0], "implemented")
+
+        for path in [
+            "/api/v2/trading/orders/histories/all/pending",
+            "/api/v1/trading/orders/histories/all/pending/summary",
+            "/api/v3/trading/my-orders/markets/us/by-date/completed",
+            "/api/v2/trading/my-orders/markets/us-opt/by-date/completed",
+            "/api/v2/trading/my-orders/markets/us-opt/pending/instruments",
+            "/api/v2/trading/my-orders/markets/{market}/pending",
+            "/api/v2/trading/my-orders/markets/{market}/order-details/{orderDate}/{orderNo}",
+            "/api/v2/trading/my-orders/markets/{market}/preorder-details/{orderDate}/{orderNo}",
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(W.classify(path, {})[0], "candidate")
+
+    def test_completed_order_client_contract_survives_bundle_route_changes(self):
+        path = "/api/v2/trading/my-orders/markets/{market}/by-date/completed"
+        new_path = "/api/v4/trading/my-orders/completed"
+        with tempfile.TemporaryDirectory() as directory:
+            catalog_path = os.path.join(directory, "catalog.json")
+            # A future UI bundle contains only v4; tossctl still calls v2/v3.
+            with mock.patch.object(W, "CATALOG", catalog_path), \
+                 mock.patch.object(W, "collect_paths", return_value=(
+                     "new-build", ["new-build"], 1, {new_path}, {},
+                 )), \
+                 mock.patch.object(W, "discover_go_probes", return_value=[]), \
+                 mock.patch.dict(os.environ, {"WTS_DIFF_OUT": ""}), \
+                 mock.patch("builtins.print"):
+                self.assertEqual(W.main(), 0)
+            with open(catalog_path, encoding="utf-8") as source:
+                endpoints = json.load(source)["endpoints"]
+
+        self.assertEqual(endpoints[new_path]["status"], "candidate")
+        self.assertEqual(endpoints[path]["status"], "implemented")
+        self.assertEqual(endpoints[path]["method"], "GET")
+        self.assertEqual(endpoints[path]["host"], "wts-cert-api")
+        self.assertEqual(endpoints[path]["evidence"], "partial")
+
+    def test_product_price_probe_preserves_contract_missing_from_bundle(self):
+        path = "/api/v1/product/stock-prices"
+        repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        probes = W.discover_go_probes(repo)
+        self.assertTrue(any(p["name"] == "quote-product-prices" for p in probes))
+        with tempfile.TemporaryDirectory() as directory:
+            catalog_path = os.path.join(directory, "catalog.json")
+            prior = {"endpoints": {path: {
+                "status": "implemented", "first_seen": "2026-06-19",
+                "observed": {"method": "GET", "host": "wts-info-api"},
+            }}}
+            with open(catalog_path, "w", encoding="utf-8") as out:
+                json.dump(prior, out)
+            with mock.patch.object(W, "CATALOG", catalog_path), \
+                 mock.patch.object(W, "collect_paths", return_value=(
+                     "new-build", ["new-build"], 1, {"/api/v1/example"}, {},
+                 )), \
+                 mock.patch.object(W, "discover_go_probes", return_value=probes), \
+                 mock.patch.dict(os.environ, {"WTS_DIFF_OUT": ""}), \
+                 mock.patch("builtins.print"):
+                self.assertEqual(W.main(), 0)
+            with open(catalog_path, encoding="utf-8") as source:
+                endpoints = json.load(source)["endpoints"]
+        self.assertEqual(endpoints[path]["status"], "implemented")
+        self.assertEqual(endpoints[path]["method"], "GET")
+        self.assertEqual(endpoints[path]["host"], "wts-info-api")
+        self.assertEqual(endpoints[path]["first_seen"], "2026-06-19")
+        self.assertEqual(endpoints[path]["observed"], prior["endpoints"][path]["observed"])
 
     def test_implemented_patterns_are_not_over_broad(self):
         # exchange 계열 패턴이 접두사라서 부르지도 않는 형제 경로까지
@@ -827,6 +1075,7 @@ class TestClassify(unittest.TestCase):
                 "internal/push",
                 "internal/monitor",
                 "internal/ops/wts_operations.go",
+                "internal/ops/research_operations.go",
             },
         )
 
@@ -926,6 +1175,19 @@ class TestClassify(unittest.TestCase):
             W._probe_inventory_path("/api/v4/calendar/monthly/2026-09"),
             "/api/v4/calendar/monthly/{month}",
         )
+
+    def test_transaction_probes_share_the_existing_client_contract(self):
+        path = "/api/v3/my-assets/transactions/markets/{market}"
+        contract = W.CURATED_CONTRACTS[path]
+        probes = []
+        for market in ("kr", "us"):
+            concrete = f"/api/v3/my-assets/transactions/markets/{market}"
+            self.assertEqual(W._probe_inventory_path(concrete), path)
+            probes.append({"name": market, "path": concrete, "method": "GET", "host": "wts-api"})
+        self.assertEqual(W.probe_inventory_mismatches(probes, {path: contract}), [])
+        overview = "/api/v3/my-assets/transactions/markets/kr/overview"
+        self.assertEqual(W._probe_inventory_path(overview), overview)
+        self.assertIsNone(W.find_inventory_entry({path: contract}, overview))
 
     def test_known_host_aliases_are_exact_and_path_scoped(self):
         path = "/api/v1/earning-call/home"

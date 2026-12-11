@@ -3,7 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
-	"io"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -160,6 +160,9 @@ func (c *Client) ListPendingOrders(ctx context.Context) ([]domain.Order, error) 
 	if err := c.getJSON(ctx, c.certBaseURL+"/api/v1/trading/orders/histories/all/pending", &envelope); err != nil {
 		return nil, err
 	}
+	if envelope.Result == nil {
+		return nil, fmt.Errorf("invalid pending orders response: result must be an array")
+	}
 
 	orders := make([]domain.Order, 0, len(envelope.Result))
 	for _, item := range envelope.Result {
@@ -189,9 +192,12 @@ func parsePendingOrder(raw json.RawMessage) domain.Order {
 		OrderedAt       string  `json:"orderedAt"`
 	}
 
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return order
-	}
+	// Unmarshal errors are tolerated per-field: Go fills every decodable
+	// field before reporting e.g. UnmarshalTypeError, and the caller needs
+	// the surviving ID/symbol for matching. Dropping everything here turned
+	// one corrupt field into an unreferenceable phantom order. Raw is always
+	// kept, so ID-based lookup keeps working even on total garbage.
+	_ = json.Unmarshal(raw, &payload)
 
 	order.ID = referenceOrderIdentifier(payload.OrderedDate, payload.OrderNo, payload.OrderID)
 	order.Symbol = firstNonEmpty(payload.Symbol, payload.StockCode)
@@ -231,18 +237,22 @@ func referenceOrderIdentifier(orderDate string, orderNo any, fallback string) st
 	return strings.TrimSpace(orderDate) + "/" + normalized
 }
 
+// parseOrderTime parses ledger timestamps. Zone-less values are Korea time:
+// the ledger runs on KST and other call sites (e.g. completed-order
+// boundaries) already use KoreaLocation. time.Local would shift them on
+// machines outside KST.
 func parseOrderTime(values ...string) *time.Time {
 	for _, value := range values {
 		if value == "" {
 			continue
 		}
-		if parsed, err := time.ParseInLocation("2006-01-02T15:04:05.999999999", value, time.Local); err == nil {
+		if parsed, err := time.ParseInLocation("2006-01-02T15:04:05.999999999", value, KoreaLocation); err == nil {
 			return &parsed
 		}
-		if parsed, err := time.ParseInLocation("2006-01-02 15:04:05.000", value, time.Local); err == nil {
+		if parsed, err := time.ParseInLocation("2006-01-02 15:04:05.000", value, KoreaLocation); err == nil {
 			return &parsed
 		}
-		if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", value, time.Local); err == nil {
+		if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", value, KoreaLocation); err == nil {
 			return &parsed
 		}
 		if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
@@ -283,7 +293,7 @@ func (c *Client) getJSON(ctx context.Context, endpoint string, target any) error
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := readBodyCapped(resp.Body, maxJSONBodyBytes)
 	if err != nil {
 		return err
 	}
@@ -332,13 +342,14 @@ func (c *Client) applySession(req *http.Request) {
 }
 
 func (c *Client) applyTradingHeaders(req *http.Request) {
-	if strings.TrimSpace(c.browserTabID) != "" {
-		req.Header.Set("Browser-Tab-Id", c.browserTabID)
+	browserTabID, appVersion := c.tradingMetadata()
+	if strings.TrimSpace(browserTabID) != "" {
+		req.Header.Set("Browser-Tab-Id", browserTabID)
 	}
 	if req.Header.Get("X-Tossinvest-Account") == "" {
 		req.Header.Set("X-Tossinvest-Account", "1")
 	}
-	if strings.TrimSpace(c.appVersion) != "" {
-		req.Header.Set("App-Version", c.appVersion)
+	if strings.TrimSpace(appVersion) != "" {
+		req.Header.Set("App-Version", appVersion)
 	}
 }

@@ -13,10 +13,13 @@ print a summary + any endpoints added/removed since the committed catalog.
 Exit code 0 reports a complete scan; collection failure or a suspicious mass
 shrink exits nonzero without overwriting the existing catalog.
 
-stdlib only (runs in CI without deps).
+stdlib only (runs in CI without deps), except `brotli` — needed only because
+the WTS CDN serves brotli regardless of Accept-Encoding (2026-11-07).
 """
 import concurrent.futures
 import datetime
+import gzip
+import io
 import json
 import os
 import re
@@ -28,6 +31,12 @@ import urllib.parse
 import urllib.request
 
 BASE = "https://www.tossinvest.com"
+# 모바일 앱 WebView 가 함께 로드하는 추가 프런트엔드(2026-11-15 발견). `.tossinvest.com`
+# 세션과 `/assets/v2/_next` 청크 레이아웃을 www 와 공유하지만 라우트 집합이 더 크다 —
+# 이들만 선언하는 엔드포인트도 같은 WTS 세션으로 호출된다(최초 측정 시 service 가
+# www 에 없는 641 개를 더했다). BASE 와 함께 크롤해 한 카탈로그로 병합한다.
+# 증권 섹션은 `im/toss/tosssecurities/webview` 가 service·mts 호스트를 로드한다.
+EXTRA_BASES = ["https://service.tossinvest.com"]
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36")
 CATALOG = os.path.join("docs", "reverse-engineering", "wts-endpoints.json")
@@ -36,6 +45,7 @@ GO_WTS_SOURCE_ROOTS = (
     "internal/push",
     "internal/monitor",
     "internal/ops/wts_operations.go",
+    "internal/ops/research_operations.go",
 )
 GO_FMT_VERB_RE = re.compile(
     r"%(?:\[[0-9]+\])?[-+#0 ']*[0-9]*(?:\.[0-9]+)?[vTtbcdoOqxXUeEfgGsxp]"
@@ -141,7 +151,7 @@ FETCH_OPENER = urllib.request.build_opener(SameOriginRedirectHandler())
 
 
 class DiscoveryByteBudget:
-    """Thread-safe monotonic downloaded-byte budget shared by the crawler."""
+    """Bound downloaded bytes plus decoded gzip bytes across the crawler."""
 
     def __init__(self, limit=DISCOVERY_MAX_TOTAL_BYTES):
         self.limit = limit
@@ -157,12 +167,14 @@ class DiscoveryByteBudget:
                     f"WTS discovery byte budget exceeded: {next_total}>{self.limit}"
                 )
 
-# The bundle currently declares these reads on cert, while live WTS captures
-# used by the production client verified the same paths on info. Both hosts are
-# therefore accepted for these exact paths; every other host mismatch remains a
-# CI failure. Keep this list narrow so it cannot turn host checking back into
-# the old "try every host" guesswork.
+# Bundle declarations and existing clients can use different, live-verified
+# hosts for the same read. Accept only the exact pairs below; every other host
+# mismatch remains a CI failure, not a reason to guess another host.
 KNOWN_HOST_ALIASES = {
+    # 2026-09-28: launcher declarations coexist with INFO callers. Both hosts
+    # returned non-empty stocks/ticsItems arrays; unrelated paths stay strict.
+    "/api/v2/search/stocks": {"wts-api", "wts-info-api"},
+    "/api/v1/tics/all": {"wts-api", "wts-info-api"},
     "/api/v1/earning-call/upcoming": {"wts-cert-api", "wts-info-api"},
     "/api/v1/earning-call/home": {"wts-cert-api", "wts-info-api"},
     "/api/v1/dashboard/wts/overview/ai-signals/personalized": {"wts-cert-api", "wts-info-api"},
@@ -179,6 +191,8 @@ IMPLEMENTED = [
     r"^/api/v1/dashboard/all-accounts$",                         # account overview (Android + live verified)
     r"^/api/v1/openapi/client$",                                  # openapi status / doctor
     r"^/api/v1/openapi/client/allowed-ips(?:/[^/]+)?$",            # openapi IP allowlist
+    r"^/api/v2/open-api/(?:registration|reissue)/cert/(?:push|status|complete)$",  # openapi setup (issue/reissue)
+    r"^/api/v1/account/frontend/terms/list$",                     # openapi setup (issuance terms)
     r"^/api/v1/autotrade/open-banking/(info/find|creatable|need-registration)$", # accumulation funding status
     r"^/api/v1/trading/open-banking/auto-trading$",              # automated-order funding registration
     r"^/api/v1/user/last-login-info$",                            # account access status
@@ -256,10 +270,13 @@ IMPLEMENTED = [
     # 별개 API)와 `current-quote`·`/for-sell` 이 그렇게 잘못 표시돼 있었다.
     r"^/api/v1/exchange/current-quote/for-buy$",
     r"^/api/v1/exchange/usd/base-exchange-rate$",
-    r"^/api/v\d+/trading/my-orders/",
+    # A new version or sibling is a separate contract, not automatic support.
+    # ListCompletedOrdersRange only calls the v2 date-range KR/US endpoint.
+    r"^/api/v2/trading/my-orders/markets/(?:kr|us|\{(?:market|param)\})/by-date/completed$",
+    r"^/api/v3/trading/my-orders/completed$",
     r"^/api/v1/trading/orders/calculate/[^/]+/(orderable-quantity|cost-basis-elements|average-price)",
     r"^/api/v2/trading/orders/calculate/[^/]+/cost-basis-elements",
-    r"^/api/v1/trading/orders/histories/all/pending",
+    r"^/api/v1/trading/orders/histories/all/pending$",
     # Paper options use a physically separate ledger and dedicated routes. The
     # feature remains lifecycle=rolling_out even though these concrete calls
     # are implemented and live-verified; rollout stability is tracked below.
@@ -282,6 +299,10 @@ IMPLEMENTED = [
     r"^/api/v1/earning-call/upcoming$",                          # market earnings
     r"^/api/v1/earning-call/home$",                              # market earnings --major
     r"^/api/v1/earning-call/events/[^/]+/info$",                 # market earnings <event-id>
+    r"^/api/v1/company-events/[^/]+/transcripts/paragraph-inferences$",
+    r"^/api/v2/company-events/[^/]+/report$",
+    r"^/api/v1/reasoning/indices/[^/]+/detail$",
+    r"^/api/v1/new-watchlists/recommend/news$",
     r"^/api/v1/community/top-rankings(?:/[^/]+)?$",              # community rankings
     r"^/api/v1/dashboard/wts/overview/ai-signals/personalized$", # market briefing
     r"^/api/v1/dashboard/wts/overview/ai-signals/latest$",       # market briefing --scope kr|us
@@ -360,6 +381,9 @@ EXCLUDED = [
     (r"^/api/v\d+/pension", "pension account flow"),
     (r"^/api/v\d+/lending/(?!revenue)", "stock lending product"),
     (r"^/api/v\d+/(auto-transfer|transfer-income|rename-documents)", "transfer/document admin"),
+    # 토스 계좌 간 주식 이동(사내 대체) 흐름. 1원 인증·계좌 검증·draft/continue 가 섞인 자산 이동
+    # 절차라 계좌관리 "변경" 과 같은 기준으로 제외한다. 2026-10-12 번들엔 descriptor 만 있고 웹 소비 코드가 없다.
+    (r"^/api/v\d+/stockinout/intra-firm/", "intra-firm stock transfer flow (asset movement)"),
     (r"^/api/v\d+/terms", "legal terms"),
     (r"^/api/v\d+/portal/agreement-modules", "legal terms UI"),
     (r"^/api/v\d+/login", "login flow (handled by auth-helper)"),
@@ -376,6 +400,56 @@ EXCLUDED = [
 ]
 
 
+def _read_asset_bytes(stream, path, budget):
+    chunks = []
+    response_bytes = 0
+    while True:
+        piece = stream.read(64 * 1024)
+        if not piece:
+            break
+        response_bytes += len(piece)
+        if budget is not None:
+            budget.reserve(len(piece))
+        if response_bytes > DISCOVERY_MAX_RESPONSE_BYTES:
+            raise RuntimeError(
+                f"WTS asset exceeds {DISCOVERY_MAX_RESPONSE_BYTES} byte limit: {path}"
+            )
+        chunks.append(piece)
+    return b"".join(chunks)
+
+
+class _BrotliReader:
+    """File-like view over a brotli body that never expands more than one
+    read() at a time, so _read_asset_bytes bounds it exactly like gzip."""
+
+    def __init__(self, payload):
+        try:
+            import brotli
+        except ImportError as exc:
+            raise RuntimeError(
+                "WTS serves brotli-compressed assets; install the decoder with "
+                "`python3 -m pip install brotli==1.2.1`"
+            ) from exc
+        self._error = brotli.error
+        self._decoder = brotli.Decompressor()
+        self._pending = payload
+
+    def read(self, size):
+        if self._decoder.is_finished():
+            return b""
+        data = b""
+        if self._pending is not None and self._decoder.can_accept_more_data():
+            data, self._pending = self._pending, None
+        try:
+            out = self._decoder.process(data, output_buffer_limit=size)
+        except self._error as exc:
+            raise RuntimeError(f"invalid brotli WTS asset: {exc}") from exc
+        if not out and self._pending is None and not self._decoder.is_finished() \
+                and self._decoder.can_accept_more_data():
+            raise RuntimeError("truncated brotli WTS asset")
+        return out
+
+
 def fetch(path, budget=None):
     # Route HTML and chunks occasionally return a transient empty/error response.
     # A single miss makes the route walk look like real endpoint deletion, so
@@ -386,7 +460,9 @@ def fetch(path, budget=None):
             current_url = BASE + path
             response = None
             for redirect_count in range(DISCOVERY_MAX_REDIRECTS + 1):
-                req = urllib.request.Request(current_url, headers={"User-Agent": UA})
+                req = urllib.request.Request(current_url, headers={
+                    "User-Agent": UA, "Accept-Encoding": "gzip, identity",
+                })
                 response = FETCH_OPENER.open(req, timeout=25)
                 status = response.getcode()
                 if not isinstance(status, int) or not 300 <= status < 400:
@@ -414,21 +490,18 @@ def fetch(path, budget=None):
                         raise RuntimeError(
                             f"refusing redirected WTS asset outside {BASE_ORIGIN}: {_origin(final_url)}"
                         )
-                chunks = []
-                response_bytes = 0
-                while True:
-                    piece = response.read(64 * 1024)
-                    if not piece:
-                        break
-                    response_bytes += len(piece)
-                    if budget is not None:
-                        budget.reserve(len(piece))
-                    if response_bytes > DISCOVERY_MAX_RESPONSE_BYTES:
-                        raise RuntimeError(
-                            f"WTS asset exceeds {DISCOVERY_MAX_RESPONSE_BYTES} byte limit: {path}"
-                        )
-                    chunks.append(piece)
-                payload = b"".join(chunks)
+                encoding = response.headers.get("Content-Encoding", "").strip().lower()
+                if encoding not in ("", "identity", "gzip", "br"):
+                    raise RuntimeError(f"unsupported WTS Content-Encoding: {encoding}")
+                payload = _read_asset_bytes(response, path, budget)
+                if encoding == "gzip":
+                    # urllib does not decompress even when the server sends gzip
+                    # without negotiation. Bound both wire and expanded bodies;
+                    # gzip.decompress would allocate the entire expansion first.
+                    with gzip.GzipFile(fileobj=io.BytesIO(payload)) as decoded:
+                        payload = _read_asset_bytes(decoded, path, budget)
+                elif encoding == "br":
+                    payload = _read_asset_bytes(_BrotliReader(payload), path, budget)
             finally:
                 response.close()
             body = payload.decode("utf-8", "ignore")
@@ -497,7 +570,16 @@ def require_fetched_assets(paths, bodies):
 # 각 라우트의 SSR HTML 에 그 라우트의 <script> 가 박혀 있으므로 브라우저 없이
 # 순수 HTTP 로 수집된다(CI 에서 그대로 동작).
 
-CHUNK_RE = r"/assets/v2/_next/static/chunks/[^\"']+\.js"
+# Toss moves the asset prefix between deploys (/assets/v2 → /assets/v3 on
+# 2026-11-07); never hard-code the version.
+CHUNK_RE = r"/assets/v\d+/_next/static/chunks/[^\"']+\.js"
+ASSET_BASE_RE = r"(/assets/v\d+)/_next/static/"
+DEFAULT_ASSET_BASE = "/assets/v2"
+
+
+def _asset_base(html, fallback=DEFAULT_ASSET_BASE):
+    match = re.search(ASSET_BASE_RE, html or "")
+    return match.group(1) if match else fallback
 
 # 토스 번들은 엔드포인트를 `host:"cert",method:"GET",path:"/api/v1/..."` 삼중으로 박아둔다.
 # 경로만 정규식으로 긁으면 두 가지를 통째로 잃는다:
@@ -538,6 +620,30 @@ REAL_SHADOWS = {
 # Keeping these in the generated inventory lets the weekly monitor retain and
 # diff every endpoint tossctl actually calls, including safe write surfaces.
 CURATED_CONTRACTS = {
+    "/api/v2/trading/orders/histories/all/pending": {
+        "method": "GET",
+        "host": "wts-cert-api",
+        "evidence": "partial",
+        "note": "Build zohm1Acaa2LR63_36yS6O, chunk 9100-d49ee1a7b36fa188.js, module 64370 export YB: CERT GET with accountKey and no query/body. Read-only live check on 2026-09-14 returned result.body array and result.totalCount number; no nonempty row observed. Existing v1 remains live and implemented. See change-analysis/2026-09-14-wts.md.",
+    },
+    "/api/v3/trading/my-orders/completed": {
+        "method": "GET",
+        "host": "wts-cert-api",
+        "evidence": "verified",
+        "note": "Build zohm1Acaa2LR63_36yS6O, module 64370 export NQ; CERT GET with accountKey. Live-verified on 2026-09-14: optional kr/us market, executedOnly=false, size/number and server key cursor; result.body nonempty order rows, pagingParam and lastPage. Used by orders completed --all-dates and completed_orders all_dates. Optional filter enum remains unexposed. See change-analysis/2026-09-14-wts.md.",
+    },
+    "/api/v2/trading/my-orders/markets/{market}/by-date/completed": {
+        "method": "GET",
+        "host": "wts-cert-api",
+        "evidence": "partial",
+        "note": "Existing internal/client/completed_orders.go call contract and HTTP fixtures: kr|us; range.from, range.to, size, number; result.body array. Both markets returned HTTP 200 with explicit empty body arrays after reauthentication on 2026-09-14. Retained independently of new bundle routes.",
+    },
+    "/api/v3/my-assets/transactions/markets/{market}": {
+        "method": "GET",
+        "host": "wts-api",
+        "evidence": "partial",
+        "note": "Existing internal/client/transactions.go call contract and HTTP fixtures: kr|us; size, filters, range.from, range.to, optional number. Reused by local history and runtime probes. Live validation on 2026-09-11 was unavailable because the WTS session returned 401.",
+    },
     "/api/v1/trade-purpose-verification/my-data/account/exists": {
         "method": "GET",
         "host": "wts-api",
@@ -836,14 +942,14 @@ def _html_build_id(html):
     return match.group(1) if match else ""
 
 
-def _add_build_manifest_chunks(build_id, chunks, budget=None):
+def _add_build_manifest_chunks(build_id, chunks, budget=None, asset_base=DEFAULT_ASSET_BASE):
     if not build_id:
         return
-    path = f"/assets/v2/_next/static/{build_id}/_buildManifest.js"
+    path = f"{asset_base}/_next/static/{build_id}/_buildManifest.js"
     manifest = fetch(path, budget)
     require_fetched_assets([path], [manifest])
     for path in re.findall(r'"(chunks/[^"]+\.js)"', manifest):
-        chunks.add("/assets/v2/_next/static/" + path)
+        chunks.add(f"{asset_base}/_next/static/" + path)
     chunks.update(re.findall(CHUNK_RE, manifest))
     return manifest
 
@@ -877,14 +983,23 @@ def _fetch_many(paths, fetcher, max_workers):
         executor.shutdown(wait=True, cancel_futures=True)
 
 
-def collect_paths():
-    byte_budget = DiscoveryByteBudget()
+def _crawl_base(byte_budget):
+    """현재 모듈 BASE 한 곳을 fixed point 까지 크롤한다.
+
+    `(root_build_id, build_ids:set, chunks:set, routes:set, chunk_bodies:dict)` 반환.
+    `fetch()` 가 읽는 모듈 전역 BASE/BASE_ORIGIN 에 의존하므로 호출 전에 호출자가
+    그 둘을 대상 베이스로 설정해야 한다.
+    """
     idx = fetch("/", byte_budget)
     require_fetched_assets(["/"], [idx])
     root_build_id = _html_build_id(idx)
     if not root_build_id:
-        raise RuntimeError("WTS root response is missing buildId; refusing partial discovery")
+        raise RuntimeError(
+            f"WTS root response is missing buildId; refusing partial discovery ({BASE})")
     build_ids = {root_build_id} - {""}
+    # Each build's manifest lives under the asset prefix of the HTML that
+    # declared it; a rolling deploy can serve builds from different prefixes.
+    build_bases = {root_build_id: _asset_base(idx)}
     chunks = set(re.findall(CHUNK_RE, idx))
     routes = set(discover_routes(idx))
     fetched_routes = {"/"}
@@ -902,7 +1017,10 @@ def collect_paths():
 
         new_builds = sorted(build_ids - loaded_builds)
         for build_id in new_builds:
-            _add_build_manifest_chunks(build_id, chunks, byte_budget)
+            _add_build_manifest_chunks(
+                build_id, chunks, byte_budget,
+                build_bases.get(build_id, build_bases[root_build_id]),
+            )
             loaded_builds.add(build_id)
             progressed = True
 
@@ -930,6 +1048,7 @@ def collect_paths():
                 chunks.update(re.findall(CHUNK_RE, html))
                 if build_id := _html_build_id(html):
                     build_ids.add(build_id)
+                    build_bases.setdefault(build_id, _asset_base(html, build_bases[root_build_id]))
             progressed = True
 
         _check_discovery_budget(build_ids, chunks, routes)
@@ -937,20 +1056,49 @@ def collect_paths():
         if not progressed:
             break
     else:
-        raise RuntimeError("WTS build/route discovery did not converge after 32 passes")
+        raise RuntimeError(
+            f"WTS build/route discovery did not converge after 32 passes ({BASE})")
 
-    # 정렬해서 받는다 — `chunks` 는 set 이라 순회 순서가 실행마다 달라지고, 그러면
-    # 같은 번들에서 매번 다른 카탈로그가 나온다(한 경로가 PATCH/DELETE 를 둘 다 선언할 때
-    # 먼저 읽힌 쪽이 이겼다). CI 가 매 실행 diff 를 만들어낸다.
-    blob = "\n".join(chunk_bodies[path] for path in sorted(chunk_bodies))
-    globals()["_ROUTE_COUNT"] = len(routes)
+    return root_build_id, build_ids, chunks, routes, chunk_bodies
+
+
+def collect_paths():
+    # www 와 추가 프런트엔드(service)를 각자 origin guard 아래서 크롤해 하나의 blob 으로
+    # 병합한다. BASE/BASE_ORIGIN 을 베이스마다 바꿔 끼우고, 하나의 byte budget 으로 전체
+    # 발굴량을 묶는다(DISCOVERY_MAX_* 는 합산 상한이 된다). blob 키는 (base, 청크경로) 라
+    # 다른 빌드의 동명 청크가 충돌하지 않고, 정렬 덕에 출력은 입력 순서에 무관하다
+    # (derive_paths 의 불변식). 끝나면 전역을 원복해 모듈 상태를 더럽히지 않는다.
+    byte_budget = DiscoveryByteBudget()
+    saved_base, saved_origin = BASE, BASE_ORIGIN
+    primary_build_id = None
+    all_build_ids, all_bodies = set(), {}
+    chunk_total = route_total = 0
+    try:
+        for index, base in enumerate([BASE, *EXTRA_BASES]):
+            globals()["BASE"] = base
+            globals()["BASE_ORIGIN"] = _origin(base)
+            root_build_id, build_ids, chunks, routes, chunk_bodies = _crawl_base(byte_budget)
+            if index == 0:
+                primary_build_id = root_build_id
+            all_build_ids |= build_ids
+            chunk_total += len(chunks)
+            route_total += len(routes)
+            for path, body in chunk_bodies.items():
+                all_bodies[(base, path)] = body
+    finally:
+        globals()["BASE"], globals()["BASE_ORIGIN"] = saved_base, saved_origin
+
+    # 정렬해서 받는다 — set 순회 순서가 실행마다 달라지면 같은 번들에서 매번 다른
+    # 카탈로그가 나온다(한 경로가 PATCH/DELETE 를 둘 다 선언할 때 먼저 읽힌 쪽이 이겼다).
+    blob = "\n".join(all_bodies[key] for key in sorted(all_bodies))
+    globals()["_ROUTE_COUNT"] = route_total
     globals()["_ROLLING_MARKER_PRESENCE"] = {
         marker: marker in blob
         for feature in ROLLING_FEATURES.values()
         for marker in feature["bundle_markers"]
     }
     norm, meta = derive_paths(blob)
-    return root_build_id, sorted(build_ids), len(chunks), norm, meta
+    return primary_build_id, sorted(all_build_ids), chunk_total, norm, meta
 
 
 def rolling_feature_snapshot(bundle_paths, marker_presence, build_ids, previous, checked_at):
@@ -1085,8 +1233,10 @@ def recommendation(path, status, note, override):
     """Return candidate priority without discarding audited triage context."""
     if status != "candidate":
         return "", note
-    if override and override.get("priority") == "deferred":
-        return "deferred", note
+    # An audited verdict (deferred/rejected) outranks the RECOMMENDED patterns;
+    # without this, a rejected override that matches a pattern resurfaces as "next".
+    if override and override.get("priority") in ("deferred", "rejected"):
+        return override["priority"], note
     for pattern, default_note in RECOMMENDED:
         if re.search(pattern, path):
             return "next", note or default_note
@@ -1141,6 +1291,14 @@ def discover_go_probes(repo_root):
 def _probe_inventory_path(path):
     """Turn fixed probe symbols into the reusable endpoint template they verify."""
     path = re.sub(
+        r"(^/api/v[12]/company-events/)(?:[0-9]+|\{id\})(?=/)",
+        r"\1{eventId}", path, count=1,
+    )
+    path = re.sub(
+        r"(^/api/v1/reasoning/indices/)[A-Z][A-Z0-9]+(?=/detail$)",
+        r"\1{indexCode}", path, count=1,
+    )
+    path = re.sub(
         r"(^/api/v1/asset-snapshot/(?:all-accounts/)?chart)/ONE_MONTH/DAY$",
         r"\1/{range}/{stepUnit}",
         path,
@@ -1171,6 +1329,11 @@ def _probe_inventory_path(path):
         count=1,
     )
     path = re.sub(r"(^/api/v4/calendar/monthly/)[^/]+$", r"\1{month}", path)
+    path = re.sub(
+        r"(^/api/v3/my-assets/transactions/markets/)(?:kr|us)$",
+        r"\1{market}",
+        path,
+    )
     return path
 
 
@@ -1221,7 +1384,8 @@ def probe_inventory_mismatches(probes, endpoints):
 def main():
     prev = {}
     if os.path.exists(CATALOG):
-        prev = json.load(open(CATALOG, encoding="utf-8"))
+        with open(CATALOG, encoding="utf-8") as source:
+            prev = json.load(source)
     overrides = prev.get("overrides", {})
     prev_eps_map = prev.get("endpoints", {})
     prev_eps = set(prev_eps_map.keys())
@@ -1334,7 +1498,7 @@ def main():
     removed = sorted(prev_eps - paths)
 
     out = {
-        "source": "tossinvest.com web bundles",
+        "source": "tossinvest.com web bundles (www + service)",
         "build_id": build_id,
         "build_ids": build_ids,
         "chunk_count": n_chunks,

@@ -3,14 +3,21 @@ title: 지원 범위
 description: 공식 Open API 대비 커버리지
 ---
 
-**tossctl 은 토스 공식 Open API의 조회·거래 범위를 100% 커버하고, 그 너머까지
-다룹니다.** 공식 키를 등록하면 공식이 지원하는 기능은 **실제로 OAuth 경로로 라우팅**되며,
-나머지는 WTS 경로로 처리됩니다. 자세한 설정 방법은
+**공식 Open API와 WTS 전용 기능의 지원 범위를 비교합니다.** 구현 여부와 실제 이용 가능 여부는 다릅니다. 인증·이용 자격·거래 시간·서버 상태에 따라 호출이 제한될 수 있습니다. 자세한 설정 방법은
 [하이브리드 가이드](/docs/guide/hybrid-openapi)를 참고하세요.
 
 - ✅ 지원 · ❌ 미지원 · 🔸 부분 지원 · 🆕 최근 30일 내 추가 또는 아직 미출시
-- `공식 API` 칼럼 = 공개 문서 기준 커버리지; 공식 키 등록 시 해당 기능은 OAuth로 라우팅
-- 공식이 ❌ 인 행 = tossctl 고유 기능 (항상 WTS)
+- `공식 API` 칼럼은 공개 계약 기준입니다. 실제 제출 경로는 명령별 정책과 설정을 따릅니다.
+- 공식이 ❌인 행은 WTS 추가 기능 또는 로컬 기능입니다. CSV·preview 자체는 WTS endpoint가 아닙니다.
+
+README의 **30+ 추가 기능**은 아래 표에서 공식 API가 ❌이고 tossctl이 ✅인 기능을
+기준으로 하며, 로컬 CSV 내보내기·주문 미리보기·실험적 모의투자는 제외합니다.
+한 행이 여러 호출을 묶기도 하므로 개별 endpoint 수와는 다릅니다.
+
+2026-09-12에 [공식 Open API 명세](https://openapi.tossinvest.com/openapi-docs/latest/openapi.json)
+**1.2.15**와 대조했습니다. 공식 API도 국내 투자자별
+매매동향, 거래량·거래대금·등락률 랭킹, 일부 시장 지표, 다건 시세를 제공합니다.
+이 영역은 WTS와 범위·필드가 달라 아래에서 부분 지원으로 표시하며 추가 기능 수에 넣지 않습니다.
 
 ## 기능 영역 ≠ 접근 경로
 
@@ -37,6 +44,7 @@ app/device header, request/response cipher를 처리하는 mobile connector가 �
 | 커맨드 | 설명 |
 |--------|------|
 | `tossctl init` | 온보딩 위저드 — 세션·공식 키·거래 설정을 단계별 안내 |
+| `tossctl openapi setup` | 웹 로그인으로 키 연결 — 기존 키 사용·저장해 둔 Secret 입력·새 키 발급(토스 앱 승인) 중 안내 |
 | `tossctl openapi login` | 공식 키 등록 (환경변수 `TOSSCTL_OPENAPI_KEY`/`TOSSCTL_OPENAPI_SECRET` 또는 플래그) |
 | `tossctl openapi status` | 키·토큰·허용 IP·라우팅 상태 진단 |
 | `tossctl openapi test` | 실제 API 호출로 연결 검증 |
@@ -46,12 +54,14 @@ app/device header, request/response cipher를 처리하는 mobile connector가 �
 
 전역 플래그 `--backend auto|wts|openapi` 로 요청별 라우팅을 직접 지정할 수 있습니다.
 
-## 조회 (읽기 전용)
+## 조회·설정 지원
+
+조회와 변경을 함께 제공하는 행이 있습니다. `add/remove`, `hide/show`, 관심종목 변경은 쓰기이며 [안전 모델](/docs/guide/safety)의 preview·confirm 정책을 따릅니다.
 
 | 기능 | 명령 | 공식 API | tossctl |
 |------|------|:--:|:--:|
 | 계좌 목록 / 요약 | `account list`, `account summary` | ✅ | ✅ |
-| 🆕 전체 계좌 자산 | `account overview [--full]` | ❌ | ✅ |
+| 전체 계좌 자산 | `account overview [--full]` | ❌ | ✅ |
 | 🆕 증권 거래 설정 조회 | `account trading-settings [--account <key>]` (간편주문만 계좌별) | ❌ | ✅ |
 | 🆕 증권 주식이체 계좌 조회 | `account transfer-accounts [--account <key>] [--full]` (번호 기본 마스킹, 이체 실행 없음) | ❌ | ✅ |
 | 🆕 증권 접속·계좌 제한 상태 | `account access-status [--account <key>]` (최근 접속, 신용거래 동결, 사고계좌 수; 변경 없음) | ❌ | ✅ |
@@ -62,28 +72,35 @@ app/device header, request/response cipher를 처리하는 mobile connector가 �
 | 상·하한가 / 매수 유의 | `quote limits`, `quote warnings` | ✅ | ✅ |
 | 매도가능수량 / 수수료 | `quote sellable`, `quote commission` | ✅ | ✅ |
 | 시세 / 캔들 | `quote get`, `quote chart` | 🔸 | ✅ |
-| 멀티 시세 / 실시간 갱신 | `quote batch --live` | ❌ | ✅ |
-| 수급(투자자별 순매수) | `quote flows` | ❌ | ✅ |
-| 시장 지수 / 지수 상세 | `market index [<코드\|이름>]` (상세에 시세원·거래 세션 포함) | ❌ | ✅ |
-| 실시간 인기 순위 | `market ranking` | ❌ | ✅ |
-| 투자자별 순매수 상위 | `market investors` | ❌ | ✅ |
+| 멀티 시세 / 실시간 갱신 | `quote batch --live` | 🔸 (다건 시세 최대 200종목) | ✅ |
+| 수급(투자자별 순매수) | `quote flows` (WTS), `quote supply` (공식) | 🔸 (국내 일별 거래량) | ✅ |
+| 시장 지수 / 지수 상세 | `market index [<코드\|이름>]` (WTS), `market indicator` (공식) | 🔸 (국내 지수·국채 8종) | ✅ |
+| 실시간 인기 순위 | `market ranking` (WTS), `market rankings` (공식) | 🔸 (거래량·거래대금·등락률 랭킹) | ✅ |
+| 🆕 투자자별 순매수·순매도 상위 | `market investors` (WTS, 순매수만), `market investor-rankings` (공식) | ✅ | ✅ |
 | 업종별 등락·상세 | `market sectors`, `market sector <id>` | ❌ | ✅ |
+| 공식 섹터 분류·랭킹·구성 종목·ETF | `sector list`, `sector rankings`, `sector show`, `sector stocks`, `sector etfs` | ✅ | ✅ |
 | 실적(어닝콜) 일정·상세 | `market earnings [event-id]` (`--major`: 주요 기업) | ❌ | ✅ |
 | 개인화 뉴스 브리핑 | `market briefing` (종목·수익률·AI 사유·뉴스) | ❌ | ✅ |
-| 🆕 핵심 실적·경제지표 | `market key-events` | ❌ | ✅ |
+| 시장·보유·관심종목 뉴스 | `market news --type <scope>` | ❌ | ✅ |
+| 핵심 실적·경제지표 | `market key-events` | ❌ | ✅ |
 | 🆕 증권 주식모으기 자금연결 상태 | `accumulate funding-status [--full]` (`banking status`는 deprecated alias; 일반 Banking/MyData 아님, 내부 ID 미출력) | ❌ | ✅ |
 | 🆕 알림 설정·상태 조회 | `notifications list`, `notifications status` (통합 설정·받은함·AI 분석 동의, 변경 없음) | ❌ | ✅ |
 | 목표가 알림 조회·관리 | `quote alert list/add/remove` | ❌ | ✅ |
 | 숨긴 보유종목 조회·관리 | `portfolio hidden list/hide/show` | ❌ | ✅ |
 | 토스 AI 시그널 | `market signals`, `market signal <symbol>` | ❌ | ✅ |
+| 종목 등락 이유·호악재 시그널 | `quote reasoning`, `quote reasons`, `quote signals` | ❌ | ✅ |
 | 조건검색(스크리너) | `market screener` | ❌ | ✅ |
+| 미국 옵션 만기·체인 조회 | `quote options <symbol> [--expiry <date>]` (가격 제외, 읽기 전용) | ❌ | ✅ |
 | 배당 내역 | `portfolio dividends` | ❌ | ✅ |
+| 예탁금 이자 지급 내역 | `account interest --year N` | ❌ | ✅ |
+| 주식대여 예상 수익·수익 순위 | `lending expected`, `lending top` (읽기 전용) | ❌ | ✅ |
 | 누적 실현손익 | `profit` | ❌ | ✅ |
 | 해외 양도소득(세금) | `tax overseas --year N` | ❌ | ✅ |
+| RIA 절세 보고서 | `tax ria` | ❌ | ✅ |
 | 주식모으기 조회 📱 | `accumulate list/status` | ❌ *(웹 UI 없음; 증권 모바일 화면에서 발견 후 WTS 검증)* | ✅ |
 | 커뮤니티 랭킹 | `community rankings` | ❌ | ✅ |
 | 관심종목 조회·관리 | `watchlist ...` | ❌ | ✅ |
-| 거래내역 ledger / 현금 overview | `transactions list/overview` | ❌ | ✅ |
+| 🆕 거래내역 ledger / 현금 overview | `transactions list/overview` (WTS, 시장별·종목명·잔고), `transactions ledger` (공식, 국내·미국 통합·결제일 기준) | 🔸 (거래내역만, 현금 overview 없음) | ✅ |
 | CSV 내보내기 | `export ...` | ❌ | ✅ |
 
 ## 거래
@@ -100,6 +117,12 @@ app/device header, request/response cipher를 처리하는 mobile connector가 �
 <Callout type="info" title="소수점 매도 (beta)">
   공식 Open API 1.1.5에 추가된 **미국 시장가 소수점 수량 매도**(`order place --fractional --side sell --qty 0.5`, 소수점 6자리)를 구현했습니다. 계약 테스트는 통과했으나 **라이브 검증은 아직**입니다 — 실거래 전 `order preview`로 확인하세요. 소수점 매수는 기존대로 금액 기반(`--amount`)입니다.
 </Callout>
+
+## 실험적 미국 옵션 모의투자
+
+기본적으로 숨겨져 있으며 `tossctl config experimental paper-trading --enable`로 옵트인합니다. CLI의 `paper status/init/deposit`, `paper order place/cancel/live-preview`, `paper orders pending/completed/cancel-all`을 제공하고 MCP에는 8개 오퍼레이션, monitor에는 4개 probe가 추가됩니다.
+
+2026-09-03 관측에서 모의 주문 생성·취소는 동작했지만 초기화 500과 교육 상태 불일치가 남았습니다. 모든 사용자에게 제공되거나 안정화되었다는 뜻은 아닙니다. 최신 관측은 아래 WTS 기록의 `rolling_features`를 확인하세요. 실거래 권한과는 분리됩니다.
 
 ## 검증 기준
 

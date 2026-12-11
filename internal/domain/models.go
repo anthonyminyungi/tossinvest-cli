@@ -318,9 +318,11 @@ type TradingHours struct {
 // TradingSession is one named window within a business day (pre-market,
 // regular, after-hours, and — US only — the day market).
 //
-// SinglePriceAuction* are KR-only: the 단일가 auction windows the KRX runs at
-// the edges of a session. They stay empty for US days rather than being faked,
-// so an empty value means "this market has no such auction", not "unknown".
+// KR after_market is the KRX/NXT union (earliest start, latest end), not an
+// NXT-open flag. It is absent only when both exchanges close the after-market.
+// SinglePriceAuction* are KR-only: the regular-market auction start is KRX-based;
+// the after-market auction end is NXT-based and may be absent while KRX opens.
+// Null or unavailable auction times stay empty and are omitted from JSON.
 type TradingSession struct {
 	Name                    string `json:"name"`
 	Start                   string `json:"start,omitempty"`
@@ -596,6 +598,44 @@ type SettlementEstimate struct {
 	SellAmount float64 `json:"sell_amount,omitempty"`
 }
 
+// LedgerTransaction is one row of the official Open API transaction ledger
+// (GET /api/v1/transactions). It is not the WTS Transaction above: KR and US
+// share one list, dates are settlement dates, and there are no names, balances
+// or ids. Amounts are unsigned decimal strings in Currency, kept as strings so
+// USD fractions are never rounded; TransactionType gives the direction and
+// IsCancellation reverses it. NetAmount is the settled figure to use — the spec
+// forbids recomputing it from Amount, Commission and Tax. Nil means the API sent
+// null (e.g. no TransactionTime or ExchangeRate while unsettled). Unknown
+// TransactionType and AssetClass values pass through unchanged.
+type LedgerTransaction struct {
+	TransactionType string  `json:"transaction_type"`
+	IsCancellation  bool    `json:"is_cancellation"`
+	Settled         bool    `json:"settled"`
+	SettlementDate  string  `json:"settlement_date"`
+	TransactionTime *string `json:"transaction_time"`
+	MarketCountry   string  `json:"market_country"`
+	Currency        string  `json:"currency"`
+	AssetClass      *string `json:"asset_class"`
+	Symbol          *string `json:"symbol"`
+	ISINCode        *string `json:"isin_code"`
+	Quantity        *string `json:"quantity"`
+	FilledPrice     *string `json:"filled_price"`
+	Amount          *string `json:"amount"`
+	Commission      string  `json:"commission"`
+	Tax             string  `json:"tax"`
+	NetAmount       *string `json:"net_amount"`
+	ExchangeRate    *string `json:"exchange_rate"`
+}
+
+// LedgerTransactionList is one page of the official ledger. A page may be empty
+// while HasNext is true; pass NextCursor back with the same filters.
+type LedgerTransactionList struct {
+	Transactions []LedgerTransaction `json:"transactions"`
+	NextCursor   string              `json:"next_cursor,omitempty"`
+	HasNext      bool                `json:"has_next"`
+	FetchedAt    time.Time           `json:"fetched_at"`
+}
+
 type WithdrawableBottomSheetEntry struct {
 	Title string  `json:"title"`
 	KRW   float64 `json:"krw,omitempty"`
@@ -611,6 +651,7 @@ type Candle struct {
 	Volume float64   `json:"volume,omitempty"`
 }
 
+// Chart candles are chronological (oldest first) in every output format.
 type Chart struct {
 	ProductCode string    `json:"product_code"`
 	Symbol      string    `json:"symbol,omitempty"`
@@ -740,6 +781,32 @@ type InvestorRanking struct {
 type InvestorRankings struct {
 	Rankings  []InvestorRanking `json:"rankings"`
 	FetchedAt time.Time         `json:"fetched_at"`
+}
+
+// InvestorTradingRankItem is one row of an official investor ranking. Amount is
+// a positive KRW value for both directions; the list it sits in gives the side.
+type InvestorTradingRankItem struct {
+	Rank     int     `json:"rank"`
+	Symbol   string  `json:"symbol"`
+	Currency string  `json:"currency"`
+	Amount   float64 `json:"amount"`
+}
+
+// InvestorTradingRanking is one investor type's official KR ranking. RankedAt
+// is nil when the server has no data, and differs between investor types.
+type InvestorTradingRanking struct {
+	Investor string                    `json:"investor"`
+	RankedAt *string                   `json:"ranked_at"`
+	NetBuy   []InvestorTradingRankItem `json:"net_buy"`
+	NetSell  []InvestorTradingRankItem `json:"net_sell"`
+}
+
+// InvestorTradingRankings is GET /api/v1/rankings/investor-trading: both
+// directions per investor, without names or quotes (unlike the WTS
+// InvestorRankings, which is net-buy only and carries both).
+type InvestorTradingRankings struct {
+	Investors []InvestorTradingRanking `json:"investors"`
+	FetchedAt time.Time                `json:"fetched_at"`
 }
 
 // EarningCall is a single upcoming earnings-call event.
@@ -1216,7 +1283,8 @@ type MarketIndicatorCandle struct {
 	Volume    float64 `json:"volume"`
 }
 
-// MarketIndicatorCandles is a page of candles for one indicator symbol.
+// MarketIndicatorCandles is a newest-first page for one indicator symbol.
+// NextBefore addresses an older page; unlike Chart, API page order is preserved.
 // Source: GET /api/v1/market-indicators/{symbol}/candles (official Open API, key required).
 type MarketIndicatorCandles struct {
 	Symbol     string                  `json:"symbol"`
@@ -1255,7 +1323,8 @@ type InvestorTrading struct {
 
 // ConditionalOrderCondition is one watch leg of a conditional order.
 type ConditionalOrderCondition struct {
-	Type             string  `json:"type"` // STOP | PROFIT_RATE
+	Type             string  `json:"type"`                 // STOP | PROFIT_RATE
+	OrderSide        string  `json:"order_side,omitempty"` // BUY | SELL — spec 1.2.24+
 	Status           string  `json:"status"`
 	TriggerPrice     float64 `json:"trigger_price"`
 	TargetProfitRate float64 `json:"target_profit_rate"`

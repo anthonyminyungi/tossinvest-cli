@@ -84,7 +84,7 @@ func readOperations() []Operation {
 	return []Operation{
 		{
 			ID: "auth_status", Method: "GET", Path: "local:auth-status", Backend: "none", Domain: "system",
-			Category: "system", Summary: "Which backends are connected and when they expire — WTS web session and official Open API key. No secrets returned. Call this to diagnose auth before other operations; a disconnected/expired backend means run `tossctl auth login` (WTS) or `tossctl openapi login` (official).",
+			Category: "system", Summary: "Which backends are connected and when they expire (WTS session, official key); no secrets. If one is missing run `tossctl auth login` (WTS) or `tossctl openapi login` (official).",
 			handler: func(_ context.Context, d *Deps, _ map[string]any) (any, error) {
 				return d.Auth, nil
 			},
@@ -121,11 +121,40 @@ func readOperations() []Operation {
 			},
 		},
 		{
+			ID: "transaction_ledger", Method: "GET", Path: "/api/v1/transactions",
+			Category: "account", Summary: "One page of the KR+US transaction ledger, unsettled first; from/to are settlement dates. Unsigned decimal amounts; type and is_cancellation give direction. Pages can be empty: follow has_next.",
+			Params: []Param{
+				{Name: "types", Type: "string[]", Desc: "OR filter: BUY, SELL, SECURITIES_TRANSFER_IN, SECURITIES_TRANSFER_OUT, DEPOSIT, WITHDRAWAL, EXCHANGE_IN, EXCHANGE_OUT, DIVIDEND, INTEREST, FEE (omit for all)"},
+				{Name: "from", Type: "string", Desc: "settlement date YYYY-MM-DD, KST, inclusive"},
+				{Name: "to", Type: "string", Desc: "settlement date YYYY-MM-DD, KST, inclusive; unsettled trades match by expected settlement date; omit for no upper bound"},
+				{Name: "cursor", Type: "string", Desc: "next_cursor from the previous call with the same filters"},
+				{Name: "limit", Type: "integer", Desc: "rows per page, 1–100 (0 = API default 20)"},
+			},
+			handler: func(ctx context.Context, d *Deps, args map[string]any) (any, error) {
+				var f official.TransactionsFilter
+				var err error
+				if f.Types, err = argStringSlice(args, "types"); err != nil {
+					return nil, err
+				}
+				if f.From, err = argString(args, "from"); err != nil {
+					return nil, err
+				}
+				if f.To, err = argString(args, "to"); err != nil {
+					return nil, err
+				}
+				if f.Cursor, err = argString(args, "cursor"); err != nil {
+					return nil, err
+				}
+				if f.Limit, err = argInt(args, "limit"); err != nil {
+					return nil, err
+				}
+				return d.Client.Transactions(ctx, f)
+			},
+		},
+		{
 			ID: "orders", Method: "GET", Path: "/api/v1/orders",
 			Category: "order",
-			Summary: "List orders with optional filters. Returns one PAGE: check has_next, " +
-				"and pass next_cursor back as cursor to get the rest — the first call is not " +
-				"necessarily the whole history.",
+			Summary:  "One page of Open API-supported orders. While has_next, pass next_cursor as cursor. Unsupported types, including pre/post-market closing-price orders, are absent from lists and detail; empty results do not prove no orders exist.",
 			Params: []Param{
 				{Name: "status", Type: "string", Desc: `"OPEN" or "CLOSED"`},
 				{Name: "symbol", Type: "string"},
@@ -160,7 +189,7 @@ func readOperations() []Operation {
 		},
 		{
 			ID: "order", Method: "GET", Path: "/api/v1/orders/{orderId}",
-			Category: "order", Summary: "Fetch a single order by id.",
+			Category: "order", Summary: "One Open API-supported order by id. Unsupported types, including pre/post-market closing-price orders, are absent as in the list.",
 			Params: []Param{{Name: "order_id", Type: "string", Required: true}},
 			handler: func(ctx context.Context, d *Deps, args map[string]any) (any, error) {
 				orderID, err := argString(args, "order_id")
@@ -283,7 +312,7 @@ func readOperations() []Operation {
 		},
 		{
 			ID: "candles", Method: "GET", Path: "/api/v1/candles",
-			Category: "market", Summary: "OHLC candles for a symbol.",
+			Category: "market", Summary: "OHLC candles for a symbol, normalized to oldest-first chronological order (latest close last), unlike the newest-first official response.",
 			Params: []Param{
 				{Name: "symbol", Type: "string", Required: true},
 				{Name: "interval", Type: "string", Required: true, Desc: "e.g. 1d, 1w, 1m"},
@@ -372,7 +401,7 @@ func readOperations() []Operation {
 		},
 		{
 			ID: "market_stocks", Method: "GET", Path: "/api/v1/stocks/all",
-			Category: "market", Summary: "Every tradable stock on one market (the universe), sorted by symbol. Thousands of rows in a single response with no pagination — low-churn batch data refreshed daily, so cache rather than re-request. Use the returned symbols with the per-symbol operations.",
+			Category: "market", Summary: "Every tradable stock on one market, sorted by symbol — thousands of rows, no pagination, refreshed daily: cache it. Symbols feed the per-symbol operations.",
 			Params: []Param{
 				{Name: "market", Type: "string", Required: true, Desc: `"KOSPI", "KOSDAQ", "NYSE", "NASDAQ", "AMEX", "KR_ETC", or "US_ETC"`},
 				{Name: "status", Type: "string", Desc: `"ACTIVE" (default), "SCHEDULED", or "DELISTED"`},
@@ -388,6 +417,91 @@ func readOperations() []Operation {
 				secType, _ := args["security_type"].(string)
 				common, _ := args["common_share"].(bool)
 				return d.Client.ListStocks(ctx, market, status, secType, common)
+			},
+		},
+		{
+			ID: "sector_catalog", Method: "GET", Path: "/api/v1/sectors",
+			Category: "market", Summary: "Official sector taxonomy: all sectors with depth (0–2) and parent id; ids feed the other sector_* ops. Not the WTS TICS tree.",
+			handler: func(ctx context.Context, d *Deps, _ map[string]any) (any, error) {
+				return d.Client.Sectors(ctx)
+			},
+		},
+		{
+			ID: "investor_trading_rankings", Method: "GET", Path: "/api/v1/rankings/investor-trading",
+			Category: "market", Summary: "KR net-buy and net-sell leaders per investor type, latest business day. Amounts are positive KRW; no names or quotes.",
+			Params: []Param{{Name: "count", Type: "integer", Desc: "rows per list, 1–100 (default 10)"}},
+			handler: func(ctx context.Context, d *Deps, args map[string]any) (any, error) {
+				count, err := argInt(args, "count")
+				if err != nil {
+					return nil, err
+				}
+				return d.Client.InvestorTradingRankings(ctx, count)
+			},
+		},
+		{
+			ID: "sector_rankings", Method: "GET", Path: "/api/v1/sectors/rankings",
+			Category: "market", Summary: "Top-100 official sectors (depth 0–1) by change rate or trading amount. Rates are decimal ratios; KRW amounts null without data.",
+			Params: []Param{
+				{Name: "type", Type: "string", Required: true, Desc: `"TOP_GAINERS" or "MARKET_TRADING_AMOUNT"`},
+				{Name: "market", Type: "string", Desc: `"KR" (default) or "US"`},
+				{Name: "duration", Type: "string", Desc: `"1d" (default), "1w", "1mo", "3mo", "6mo", or "1y" — trading days`},
+			},
+			handler: func(ctx context.Context, d *Deps, args map[string]any) (any, error) {
+				typ, err := argString(args, "type")
+				if err != nil {
+					return nil, err
+				}
+				market, _ := args["market"].(string)
+				duration, _ := args["duration"].(string)
+				return d.Client.SectorRankings(ctx, typ, market, duration)
+			},
+		},
+		{
+			ID: "sector_profile", Method: "GET", Path: "/api/v1/sectors/{sectorId}",
+			Category: "market", Summary: "One official sector's summary and 1d–1y change rates (decimal ratio, null = no constituents on that market).",
+			Params: []Param{
+				{Name: "sector_id", Type: "string", Required: true, Desc: "id from sector_catalog"},
+				{Name: "market", Type: "string", Desc: `"KR" (default) or "US"`},
+			},
+			handler: func(ctx context.Context, d *Deps, args map[string]any) (any, error) {
+				id, err := argString(args, "sector_id")
+				if err != nil {
+					return nil, err
+				}
+				market, _ := args["market"].(string)
+				return d.Client.Sector(ctx, id, market)
+			},
+		},
+		{
+			ID: "sector_constituents", Method: "GET", Path: "/api/v1/sectors/{sectorId}/stocks",
+			Category: "market", Summary: "Common stocks in an official sector (sub-sectors included), market cap desc. Today's volume/amount null without a quote.",
+			Params: []Param{
+				{Name: "sector_id", Type: "string", Required: true, Desc: "id from sector_catalog"},
+				{Name: "market", Type: "string", Desc: `"KR" (default) or "US"`},
+			},
+			handler: func(ctx context.Context, d *Deps, args map[string]any) (any, error) {
+				id, err := argString(args, "sector_id")
+				if err != nil {
+					return nil, err
+				}
+				market, _ := args["market"].(string)
+				return d.Client.SectorStocks(ctx, id, market)
+			},
+		},
+		{
+			ID: "sector_etfs", Method: "GET", Path: "/api/v1/sectors/{sectorId}/etfs",
+			Category: "market", Summary: "ETFs under an official sector (sub-sectors excluded): symbol and name only.",
+			Params: []Param{
+				{Name: "sector_id", Type: "string", Required: true, Desc: "id from sector_catalog"},
+				{Name: "market", Type: "string", Desc: `"KR" (default) or "US"`},
+			},
+			handler: func(ctx context.Context, d *Deps, args map[string]any) (any, error) {
+				id, err := argString(args, "sector_id")
+				if err != nil {
+					return nil, err
+				}
+				market, _ := args["market"].(string)
+				return d.Client.SectorETFs(ctx, id, market)
 			},
 		},
 		{
@@ -417,7 +531,7 @@ func readOperations() []Operation {
 		},
 		{
 			ID: "stock_supply", Method: "GET", Path: "/api/v1/stocks/{symbol}/supply",
-			Category: "market", Summary: "KR stock supply series — investor-type trading (with the 7-way institution breakdown, foreign holding, CFD balance), short selling, credit trades, securities lending, or program trades. Daily time series with a cursor. Fields not yet tallied for a date are null, which is distinct from zero.",
+			Category: "market", Summary: "KR daily investor flows (7-way institutions, foreign holdings, CFD), short selling, credit, lending or program trades; cursor pagination. Unavailable fields are omitted, distinct from zero. Short rates are decimal ratios of daily totals including pre/post-market closing-price sessions and after-market.",
 			Params: []Param{
 				{Name: "symbol", Type: "string", Required: true, Desc: "KR ticker, e.g. 005930"},
 				{Name: "type", Type: "string", Desc: `"investor" (default), "short", "credit", "lending", or "program"`},
@@ -452,7 +566,7 @@ func readOperations() []Operation {
 		},
 		{
 			ID: "market_calendar", Method: "GET", Path: "/api/v1/market-calendar/{country}",
-			Category: "market", Summary: "Trading-hours calendar (previous/today/next business day) for KR or US, normalized to one shape across both markets: each day carries a holiday flag and a session list (pre_market, day_market for US, regular_market, after_market) with KR single-price auction windows where they apply. Also available as `tossctl market business-days`.",
+			Category: "market", Summary: "KR/US previous/today/next business-day sessions and holiday flag. KR after_market is the KRX/NXT union (absent only if both close); its single_price_auction_end is NXT-based and omitted if NXT closes. KR pre/post closing-price sessions excluded; US includes day_market.",
 			Params: []Param{
 				{Name: "country", Type: "string", Required: true, Desc: `"KR" or "US"`},
 				{Name: "date", Type: "string", Desc: "reference date YYYY-MM-DD (default: today)"},

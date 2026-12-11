@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -27,6 +26,7 @@ func newAuthCmd(opts *rootOptions) *cobra.Command {
 		loginHeadless bool
 		loginLink     bool
 		loginQROutput string
+		loginPhone    bool
 	)
 
 	loginCmd := &cobra.Command{
@@ -44,6 +44,14 @@ func newAuthCmd(opts *rootOptions) *cobra.Command {
 			if loginQROutput != "" {
 				cfg.QROutputPath = loginQROutput
 			}
+			if loginPhone {
+				phone, ok, err := resolvePhoneLogin(cmd.ErrOrStderr(), os.Getenv)
+				if err != nil || !ok {
+					return err
+				}
+				cfg.Phone = phone
+				fmt.Fprint(cmd.ErrOrStderr(), i18n.T("auth.phone.msg.waiting"))
+			}
 
 			sess, err := app.authService.LoginWith(cmd.Context(), cfg)
 			if err != nil {
@@ -56,6 +64,7 @@ func newAuthCmd(opts *rootOptions) *cobra.Command {
 	loginCmd.Flags().BoolVar(&loginHeadless, "headless", false, "Run Chrome headless (required for remote/CLI-only login)")
 	loginCmd.Flags().BoolVar(&loginLink, "link", false, "Print a phone-openable Toss login link instead of showing a browser window")
 	loginCmd.Flags().StringVar(&loginQROutput, "qr-output", "", "Path to write the current QR PNG (forward to phone via messenger)")
+	loginCmd.Flags().BoolVar(&loginPhone, "phone", false, i18n.T("auth.login.flag.phone"))
 
 	var extendTimeout time.Duration
 	var extendIfExpiring time.Duration
@@ -193,9 +202,7 @@ func newAuthCmd(opts *rootOptions) *cobra.Command {
 func writeAuthStatus(w io.Writer, format output.Format, status auth.Status) error {
 	switch format {
 	case output.FormatJSON:
-		encoder := json.NewEncoder(w)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(status)
+		return output.WriteJSON(w, status)
 	case output.FormatCSV:
 		return fmt.Errorf("csv output is not supported for auth status")
 	case output.FormatTable:
@@ -268,9 +275,7 @@ func writeImportResult(w io.Writer, format output.Format, sessionFile string, se
 
 	switch format {
 	case output.FormatJSON:
-		encoder := json.NewEncoder(w)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(payload)
+		return output.WriteJSON(w, payload)
 	case output.FormatCSV:
 		return fmt.Errorf("csv output is not supported for auth import")
 	case output.FormatTable:
@@ -301,9 +306,7 @@ func writeLogoutResult(w io.Writer, format output.Format, sessionFile string, cl
 
 	switch format {
 	case output.FormatJSON:
-		encoder := json.NewEncoder(w)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(payload)
+		return output.WriteJSON(w, payload)
 	case output.FormatCSV:
 		return fmt.Errorf("csv output is not supported for auth logout")
 	case output.FormatTable:

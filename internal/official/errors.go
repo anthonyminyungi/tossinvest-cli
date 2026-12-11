@@ -2,6 +2,7 @@ package official
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -14,6 +15,10 @@ var (
 	ErrIPNotAllowed = errors.New("official: IP not allowed")
 	ErrRateLimited  = errors.New("official: rate limited")
 	ErrServer       = errors.New("official: server error")
+	// ErrAccountAmbiguous: several accounts and no openapi.account_seq. It is
+	// raised before any request, so reads may fall back to the web session
+	// (which uses its own primary account); orders never cross-fallback.
+	ErrAccountAmbiguous = errors.New("official: account ambiguous")
 )
 
 // APIError represents a non-retryable 4xx error from the official API.
@@ -55,6 +60,14 @@ func classifyStatus(code int, body []byte) error {
 // or the request should be retried via the unofficial (web-session) client.
 // Returns true for sentinel errors; false for *APIError passthroughs.
 func ShouldFallback(err error) bool {
+	// Cancellation is not an availability signal: falling back to WTS on
+	// a canceled context wastes work and masks the caller's cancellation.
+	// DeadlineExceeded is deliberately NOT here: http.Client.Timeout errors
+	// match it (net/http timeoutError.Is), and a hung official server is
+	// exactly when the WTS fallback should run.
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return false
@@ -63,5 +76,6 @@ func ShouldFallback(err error) bool {
 		errors.Is(err, ErrAuth) ||
 		errors.Is(err, ErrIPNotAllowed) ||
 		errors.Is(err, ErrRateLimited) ||
-		errors.Is(err, ErrServer)
+		errors.Is(err, ErrServer) ||
+		errors.Is(err, ErrAccountAmbiguous)
 }

@@ -2,6 +2,34 @@
 
 운영 측면의 가이드 — API 회귀 감시 cron 설정, 알림 채널 등.
 
+## 자동 PR 운영
+
+- **Repository Metadata**: 매일 08:17 KST에 통계·스타 차트·후원자를 한 PR로 갱신합니다.
+  다운로드는 매일 관측하며, 미병합 PR의 이전 관측도 보존합니다. 별·포크 과거 값은 현재
+  남아 있는 목록으로 역산한 값이라 취소·삭제 시 과거 행도 바뀔 수 있습니다.
+- **Daily Monitor**: 하루 두 번 API 생존과 공식 스펙을 확인합니다. 실제 스펙·지원 범위
+  마커 변경만 PR로 남깁니다. **WTS API Monitor**의 주간 웹 빌드·APK 후보 감시는 유지합니다.
+- 각 자동화는 생성 전에 같은 종류의 열린 bot PR을 재사용하고 최신 main을 정상 병합합니다.
+  force-push는 하지 않으며, 충돌·중복 PR·예상 밖 파일·외부 PR은 중단하여 사람이 검토합니다.
+- main이 바뀌면 **Refresh Automation PRs**가 허용된 데이터 PR만 최신화합니다.
+  GITHUB_TOKEN 자동 병합은 후속 push workflow를 만들지 않으므로 6시간마다 복구 점검도 합니다.
+  열린 대상이 없으면 브랜치 체크아웃·생성·CI 실행 없이 종료합니다.
+  실제 pull_request CI의 실행 승인을 처리하며, 최신 main 기준 필수 검사를 통과해야 병합됩니다.
+  CI 생략 커밋이나 별도 dispatch 검사로 우회하지 않습니다.
+- Renovate(호스팅 앱, 설정은 `renovate.json`)가 매주 화요일 오전 minor/patch를 생태계별로 묶어
+  올립니다. 출시 후 3일이 지난 버전만 고르며, 최신 main 기준 필수 검사를 통과해야 병합됩니다.
+  - 자동 병합: 웹사이트·Actions 묶음, 잠금 파일 갱신, Go 패치. Go 패치는 표준 라이브러리
+    취약점이 govulncheck로 모든 PR을 막지 않도록 일정·출시 대기 없이 바로 올립니다.
+  - 사람이 병합: Go 의존성과 Python 묶음. Go 의존성은 배포 바이너리에 들어갑니다.
+  - 대시보드 승인 후 PR 생성: 메이저, Go 마이너, `tools/asc/requirements.txt`. 이 파일은
+    `uv pip compile` 산출물이라 줄 단위 갱신을 피합니다. 보안 패치는 승인 없이 바로 열립니다.
+  - Node 타입 major는 문서 서버의 Node 24에 맞춰 올리지 않습니다.
+  - `pnpm.overrides`의 `이름@메이저` 항목은 Renovate가 건드리지 못합니다. 정확한 버전으로 고정하면
+    패치가 막히므로 캐럿 범위로 적습니다.
+
+실패하면 Actions 로그와 해당 PR의 최신 SHA를 확인하세요. 충돌을 강제로 덮거나 PR을
+반복 생성하지 말고 기존 PR을 수정하거나, 관측값을 대체 PR에 보존한 뒤 정리합니다.
+
 ## WTS build + 일반 Toss Android 버전 감시
 
 저장소의 주간 `WTS API Monitor` workflow는 서로 다른 두 접근 경로를 함께 보되 섞지 않습니다.
@@ -10,7 +38,9 @@
   chunk 수, endpoint 추가·삭제를 `docs/reverse-engineering/wts-endpoints.json`과 비교합니다.
   root ID가 같아도 active 집합이 바뀌면 이전/현재 집합을 Discord 알림에 표시합니다. 수집
   결과가 기존 endpoint의 75% 아래로 급감하거나 root build ID/manifest를 확인할 수 없으면
-  부분 fetch로 판정해 카탈로그를 덮어쓰지 않습니다.
+  부분 fetch로 판정해 카탈로그를 덮어쓰지 않습니다. gzip 번들은 해제한 뒤 분석하며,
+  압축 본문과 해제한 본문 각각에 크기 제한을 적용합니다. 총 수집 예산에는 둘 다 포함하고,
+  손상된 gzip이나 지원하지 않는 Content-Encoding은 수집 실패로 처리합니다.
 - **일반 Toss Android 앱**: `viva.republica.toss`의 공개 배포 후보 버전을
   `docs/reverse-engineering/android-app.json`의 마지막 정적 감사본과 비교합니다. Google Play가
   안정적인 기계용 version 필드를 제공하지 않아 APKPure 메타데이터를 **비신뢰 후보 신호**로만
@@ -29,30 +59,49 @@ jq . /tmp/android_diff.json
 이 감시는 모바일 API를 호출하거나 사용자 토큰을 수집하지 않습니다. 앱 버전이 바뀌었다는
 사실만 다음 정적 감사의 트리거로 사용합니다.
 
-## 공식 API 변경의 Codex 정기 분석
+## 공식 API 변경의 정기 분석 (Claude Code)
 
 `Daily Monitor`는 GitHub-hosted runner에서 공식 REST/AsyncAPI 스펙을 결정적으로 수집하고
 변경분을 보호된 자동화 PR로 기록합니다. 의미 해석은 공개 저장소에 self-hosted runner를 연결하지 않고,
-소유자 Mac의 [`tools/codex_api_analysis.sh`](../tools/codex_api_analysis.sh)가 담당합니다.
-로컬의 ChatGPT 로그인(`codex login`)을 재사용하므로 별도 OpenAI API 키나 API 과금이 없고,
-GitHub에는 Codex OAuth 파일을 저장하지 않습니다.
+소유자 Mac의 [`tools/api_change_analysis.sh`](../tools/api_change_analysis.sh)가 Claude Code로 수행합니다.
+로컬 claude.ai 로그인을 재사용하므로 별도 API 키나 GitHub secret이 없습니다.
 
 ```bash
-tools/codex_api_analysis.sh --check  # 미분석 spec 변경 여부만 확인
-tools/codex_api_analysis.sh          # 필요할 때만 분석 파일과 PR 생성
+tools/api_change_analysis.sh --check  # 미분석 spec 변경 목록만 확인
+tools/api_change_analysis.sh          # 미분석 변경마다 분석 파일과 PR 생성(한 번에 최대 3건)
 ```
 
-Codex 데스크톱 앱을 계속 실행할 수 있으면 공식 **예약** 기능에서 이 작업을 격리 worktree로
-실행하는 구성이 우선입니다. Codex CLI 자체에는 예약 관리 명령이 없으므로 터미널만 사용하는
-환경에서는 macOS `launchd`가 `codex exec` 스크립트를 호출하는 방식이 공식 비대화형 실행 모델에
-맞는 대안입니다. 현재 운영 환경은 이 대안을 사용해 매일 07:20·19:20 KST에 실행합니다.
-GitHub 모니터의 07:00·19:00 KST 수집 뒤 20분 여유를 둔 값입니다. 두 스케줄러를 동시에 켜지
-않습니다. 스크립트는 임시 clone에서만 작업하며,
-가장 최근 스펙 변경이 이미 분석됐으면 아무 변경 없이 종료합니다. 한 날짜에 변경이 둘 이상이면
-두 번째부터 commit 축약값을 파일·브랜치에 붙여 누락을 방지합니다. 공개 PR의 코드를 개인 Mac에서
-실행하지 않는 것이 이 분리의 핵심입니다. GitHub-hosted Codex Action은 별도 OpenAI API 키와 API
-사용량이 필요하고, 개인 ChatGPT 인증 파일을 공개 OSS의 self-hosted runner에 복제하는 방식은
-사용하지 않습니다.
+- **미분석 판정**: 분석 파일에 그 스펙 커밋 해시가 적혀 있으면 분석된 것입니다. 최신 스냅샷부터
+  거슬러 올라가 처음 분석된 커밋을 만날 때까지가 모두 대기 대상이고, 오래된 것부터 처리합니다.
+  (예전에는 최신 커밋 하나만 봐서, 두 실행 사이에 변경이 둘 쌓이면 앞의 것이 영영 빠졌습니다.)
+- **격리(읽기 전용 모델)**: 차분(`tools/openapi_diff.py`, AsyncAPI `git show`)은 스크립트가 먼저 만들어
+  checkout 밖의 파일로 넘깁니다. 모델은 `claude -p --safe-mode --strict-mcp-config --permission-mode dontAsk`로
+  `Read`·`Grep`·`Glob`만, 그것도 checkout 과 입력 폴더 경로로 한정해 씁니다(쓰기·Bash·웹 금지). 경로 없는
+  `Read` 는 `--safe-mode` 에서도 디스크 전체를 읽을 수 있음을 2026-11-07 실측으로 확인했습니다 — 보고서가 공개 PR
+  본문이 되므로 홈 폴더의 키·세션 파일을 읽지 못하게 막습니다. 보고서는 출력으로만 돌려주고, 공개 전에 비밀값
+  모양의 문자열(`tssk_live_…`, GitHub·AWS·Slack 토큰, 개인 키)이 있으면 중단합니다. 스펙 문구에 지시가 섞여도
+  저장소·도구·`.git`(훅·설정)을 바꿀 수 없습니다. 파일 쓰기·커밋·PR은 스크립트가 하고, 제목·커밋 해시가
+  없거나 checkout이 바뀌었으면 중단합니다. 공개 PR의 코드는 개인 Mac에서 실행하지 않습니다.
+- **스케줄**: macOS `launchd`(`~/Library/LaunchAgents/com.tossctl.api-analysis.plist`)가 매일 07:20·19:20 KST에
+  `origin/main` 의 스크립트를 실행합니다(로컬 checkout 이 어느 브랜치에 있든 같은 버전). 실패하면 macOS 알림이 뜹니다. GitHub 모니터의 07:00·19:00 KST 수집 뒤 20분 여유를 둔 값입니다. Mac이 잠들어 있던 동안
+  놓친 실행은 깨어날 때 한 번 돕니다. 로그: `~/Library/Logs/tossctl-api-analysis.log`.
+- 2026-11 Codex 구독 해지로 Codex CLI(`codex exec`)에서 Claude Code로 옮겼습니다.
+
+## 무인 자동 개발 (Orca)
+
+감지된 변동을 사람 없이 대응·배포하는 파이프라인입니다. 절차와 규칙은
+[`docs/automation/auto-dev.md`](automation/auto-dev.md)가 유일한 지시서입니다.
+
+- **큐**: GitHub 이슈 라벨 `auto-dev`. 위 분석이 `feature-candidate`/`breaking-risk` 면
+  `tools/api_change_analysis.sh` 가, WTS 카탈로그에서 코드가 쓰는 경로가 사라지면
+  `tools/auto_dev_precheck.py` 가 만듭니다.
+- **실행**: Orca 자동화 `tossctl 자동 개발`(Claude, 실행마다 `origin/main` 새 worktree)이 매시간
+  사전 검사(`tools/auto_dev_precheck.py`, `origin/main` 버전)를 돌려 할 일이 있을 때만 시작합니다.
+- **안전장치**: `auto-dev/*` PR 은 `Auto-dev Guard`(`pull_request_target` — 기준 브랜치의 정의로 실행돼 PR 이
+  고칠 수 없음)가 main 의 `tools/auto_dev_guard.sh` 로 보호 경로(주문·거래 쓰기, CI·릴리즈, 설치·셀프업데이트,
+  인증 헬퍼, 의존성, 자동화 자신) 변경을 검사해, 위반이면 PR 을 닫아 머지를 막습니다(이름 변경도 양쪽 경로로
+  검사). CI 의 같은 단계는 이중 방어입니다. 멈춘 이슈는
+  `ready-for-human` 라벨과 macOS 알림으로 넘어옵니다. 배포는 하루 1회까지, `verify-live` 가 초록이어야 끝입니다.
 
 ## API 회귀 감시 (`tossctl monitor api`)
 
@@ -61,10 +110,10 @@ GitHub 모니터의 07:00·19:00 KST 수집 뒤 20분 여유를 둔 값입니다
 - [#15 / #17](https://github.com/JungHoonGhae/tossinvest-cli/issues/15) — User-Agent 핑거프린팅 차단 (v0.3.6 fix)
 - [#29](https://github.com/JungHoonGhae/tossinvest-cli/issues/29) — `/sections/all` body 계약 변경 (v0.4.8 fix)
 
-`monitor api` 명령은 82개 read-only endpoint 를 schema-invariant probe 로 호출해 이런 변경을 사용자보다 먼저 감지합니다.
+`monitor api` 명령은 91개 read-only endpoint 를 schema-invariant probe 로 호출해 이런 변경을 사용자보다 먼저 감지합니다.
 
 `experimental.paper_trading=true`로 옵트인한 경우에는 모의 잔고·교육 요약·대기 주문·완료
-주문 4개를 추가해 총 86개를 검사합니다. 옵트인하지 않은 사용자의 일반 회귀 신호와 아직
+주문 4개를 추가해 총 95개를 검사합니다. 옵트인하지 않은 사용자의 일반 회귀 신호와 아직
 롤아웃 중인 기능의 신호가 섞이지 않도록 기본 목록에서는 제외합니다.
 
 ### 동작 흐름
@@ -83,17 +132,17 @@ GitHub 모니터의 07:00·19:00 KST 수집 뒤 20분 여유를 둔 값입니다
 
 ### Probe 목록
 
-런타임 목록인 `internal/monitor.Probes()` 가 단일 진실 소스입니다. 77개는
+런타임 목록인 `internal/monitor.Probes()` 가 단일 진실 소스입니다. 85개는
 `internal/ops` 레지스트리의 오퍼레이션 옆 `ProbeSpec` 또는 공용 probe에서 파생되고,
-카탈로그 오퍼레이션이 없는 CLI 전용 5개만 `internal/monitor/probes.go` 에 직접 선언됩니다.
+카탈로그 오퍼레이션이 없는 CLI 전용 6개만 `internal/monitor/probes.go` 에 직접 선언됩니다.
 
 | 보호 영역 | Probe (개수) |
 | --- | --- |
 | 계좌·포트폴리오 | `account-list`, `account-summary-overview`, `account-all-overview`, `account-receivable`, `account-interest-years`, `account-commission-info`, `account-last-login`, `account-margin-frozen`, `account-accident-count`, `portfolio-positions`, `portfolio-folders`, `hidden-holdings`, `trading-simple-trade`, `trading-exchange-choice`, `trading-ats-notification`, `option-real-time-tick`, `securities-transfer-my-accounts`, `securities-transfer-recent-accounts`, `asset-performance-all`, `asset-performance-account`, `asset-snapshots-all`, `asset-snapshots-account`, `asset-snapshot-detail-all`, `asset-snapshot-detail-account` (24) |
-| 주문·자금 | `pending-orders`, `order-funding`, `auto-trades` (3) |
-| 시세·종목 | `quote-stock-infos`, `quote-trades`, `quote-orderbook`, `quote-price-limits`, `quote-charts`, `quote-reasons`, `quote-crypto`, `quote-stock-signals`, `stock-search`, `trading-flows`, `option-expiries` (11) |
-| 시장·리서치 | `market-index`, `index-prices`, `index-info`, `stock-ranking`, `investor-rankings`, `theme-rankings`, `sectors-tics`, `sector-detail-simple`, `sector-detail-overview`, `sector-detail-stocks`, `sector-detail-etfs`, `sector-detail-news`, `ai-signals`, `ai-signal-detail`, `screener-presets`, `screener-filter-range`, `earning-call`, `earning-call-home`, `earning-call-detail`, `news-briefing`, `market-news-briefing`, `market-issues`, `market-calendar`, `market-key-events`, `market-halt`, `market-trading-hours` (26) |
-| 개인화·계좌 부가기능 | `community-rankings`, `lending-expected`, `lending-top-revenue`, `accumulation-plans`, `profit-overview`, `ria-report`, `open-banking-status`, `open-banking-creatable`, `open-banking-registration`, `auto-trading-open-banking`, `notification-settings`, `notification-inbox-unread`, `notification-reasoning-agreement`, `notification-reasoning-news-count`, `price-alerts`, `watchlist`, `watchlist-groups`, `watchlist-group` (18) |
+| 주문·자금 | `pending-orders`, `completed-orders-all-dates`, `order-funding`, `auto-trades`, `transactions-kr`, `transactions-us` (6) |
+| 시세·종목 | `quote-product-prices`, `quote-stock-infos`, `quote-trades`, `quote-orderbook`, `quote-price-limits`, `quote-charts`, `quote-reasons`, `quote-crypto`, `quote-stock-signals`, `stock-search`, `trading-flows`, `option-expiries` (12) |
+| 시장·리서치 | `market-index`, `index-prices`, `index-info`, `stock-ranking`, `investor-rankings`, `theme-rankings`, `sectors-tics`, `sector-detail-simple`, `sector-detail-overview`, `sector-detail-stocks`, `sector-detail-etfs`, `sector-detail-news`, `ai-signals`, `ai-signal-detail`, `screener-presets`, `screener-filter-range`, `earning-call`, `earning-call-home`, `earning-call-detail`, `earning-call-transcript`, `earning-call-report`, `ai-index-detail`, `news-briefing`, `market-news-briefing`, `holdings-news`, `market-issues`, `market-calendar`, `market-key-events`, `market-halt`, `market-trading-hours` (30) |
+| 개인화·계좌 부가기능 | `community-rankings`, `lending-expected`, `lending-top-revenue`, `accumulation-plans`, `profit-overview`, `ria-report`, `open-banking-status`, `open-banking-creatable`, `open-banking-registration`, `auto-trading-open-banking`, `notification-settings`, `notification-inbox-unread`, `notification-reasoning-agreement`, `notification-reasoning-news-count`, `price-alerts`, `watchlist`, `watchlist-groups`, `watchlist-group`, `watchlist-news` (19) |
 | 모의투자(옵트인) | `paper-cash-balance`, `paper-education-summary`, `paper-pending-orders`, `paper-completed-orders` (4) |
 
 이름·method·endpoint 전체 매핑은 [`AGENTS.md`](../AGENTS.md) 의 “Probe 목록”에 있고,
@@ -101,16 +150,22 @@ GitHub 모니터의 07:00·19:00 KST 수집 뒤 20분 여유를 둔 값입니다
 
 ```bash
 go run ./tools/wtsinventory -mode probes -root "$(pwd)" | jq 'length'
-# 82
+# 91
 ```
 
-위 inventory 명령은 사용자 설정과 무관한 안정 표면 82개를 출력합니다. 실제
+위 inventory 명령은 사용자 설정과 무관한 안정 표면 91개를 출력합니다. 실제
 `tossctl monitor api`는 옵트인 설정을 읽어 paper probe 4개를 더 실행합니다. WTS 주간 정적 모니터는 별도로
 `rolling_features.paper-trading-us-options`의 UI flag·활성 build·critical endpoint와 stable
 승격 기준 변경을 감시합니다. 현재 `/paper/init`의 불투명한 500이 해결되지 않아 승격 심사는
 `blocked`입니다.
 
 각 probe 는 status 200 + 핵심 JSON 경로 존재 + 타입을 검사합니다. Toss 가 새 필드를 추가하는 변경은 통과시키고, 핵심 필드가 사라지거나 빈 응답을 받으면 실패합니다.
+
+계좌·관심종목 폴더에 의존하는 probe는 선행 조회를 검증한 뒤 실행합니다. 폴더 조회가
+정상이고 목록이 비었을 때만 `skipped`로 표시합니다. 선행 조회 실패·응답 손상·probe 누락은
+`blocked by account-list` 또는 `blocked by watchlist-groups`로 실패 처리하고, 선행 probe의
+원래 상태 코드도 남깁니다. `--quiet`에서도 이 실패 사유를 출력합니다. 선행 조회에 의존하지
+않는 probe는 계속 검사합니다.
 
 ### Cron + 알림 합성
 
@@ -135,7 +190,7 @@ Discord 외 Slack · ntfy · macOS notification · 이메일 등 다른 채널 �
   ✓ index-prices — status=200 (53ms)
   … remaining probes …
 
-82 passed, 0 failed, 0 skipped
+85 passed, 0 failed, 0 skipped
 ```
 
 계정에 관심종목 폴더가 하나도 없으면 `watchlist-group` 상세 probe는 적용할 대상이 없어
@@ -154,7 +209,7 @@ webhook 페이로드:
 
 ```
 🚨 tossctl API regression detected (0.4.9)
-2026-05-13 10:00 UTC — 1/82 probes failed
+2026-05-13 10:00 UTC — 1/86 probes failed
 
 ❌ portfolio-positions — POST wts-cert-api.tossinvest.com/api/v2/dashboard/asset/sections/all
     status=200, result.sections is empty — likely body-contract regression (#29-class)
@@ -169,6 +224,10 @@ webhook 페이로드:
 공용 의존성은 `ProbeRefs`로 이름을 참조해 실제 probe는 한 번만 실행합니다. 계좌 범위
 요청은 `AccountScoped: true`로 표시하면 monitor가 먼저 검증한 `account-list` 응답에서
 기본 계좌 키를 구해 `accountKey` 헤더로 넣습니다.
+
+실행 회귀 테스트는 `internal/monitor/runner_test.go`에 있습니다. 실제 실행 경로에 로컬 HTTP
+서버 또는 fixture transport를 연결해 선행 조회·인증 정보 전달·동시 실행 제한·취소를 검증하며,
+실제 토스 세션은 사용하지 않습니다.
 
 ```go
 Probe: &ProbeSpec{

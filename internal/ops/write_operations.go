@@ -26,7 +26,7 @@ func (b OfficialBroker) PlacePendingOrder(ctx context.Context, intent orderinten
 }
 
 func (b OfficialBroker) CancelPendingOrder(ctx context.Context, intent orderintent.CancelIntent) (trading.MutationResult, error) {
-	return b.Client.CancelOrder(ctx, intent.OrderID)
+	return b.Client.CancelOrder(ctx, intent)
 }
 
 func (b OfficialBroker) AmendPendingOrder(ctx context.Context, intent orderintent.AmendIntent) (trading.MutationResult, error) {
@@ -108,9 +108,10 @@ func writeOperations() []Operation {
 				{Name: "quantity", Type: "number", Desc: "share count (required unless fractional buy)"},
 				{Name: "price", Type: "number", Desc: "limit price (required for limit orders)"},
 				{Name: "amount", Type: "number", Desc: "order amount for fractional US buy"},
-				{Name: "currency_mode", Type: "string", Desc: `"KRW" (default) or "USD" for US price input`},
+				{Name: "currency_mode", Type: "string", Desc: `"KRW" (default) or "USD". US fractional-buy amounts and US limit prices are USD-denominated on this official-only path: non-USD values are rejected, convert via WTS/CLI first`},
 				{Name: "fractional", Type: "boolean", Desc: "US fractional market order"},
-				{Name: "time_in_force", Type: "string", Desc: `"DAY" (default) | "CLS" (US limit-on-close) | "OPG" (KR opening single-price; limit or market). Rejected on other combinations and on fractional orders.`},
+				{Name: "time_in_force", Type: "string", Desc: `"DAY" (default) | "CLS" (US limit-on-close) | "OPG" (KR opening single-price, limit only — market orders are rejected). Rejected on other combinations and on fractional orders.`},
+				{Name: "client_order_id", Type: "string", Desc: "optional idempotency key (official API only, 1-36 of A-Z a-z 0-9 - _). Reusing it within 10 minutes returns the first order instead of placing another: reuse it only when retrying the same order"},
 			}, executeParams...),
 			handler: placeHandler,
 		},
@@ -133,7 +134,7 @@ func writeOperations() []Operation {
 			Params: append([]Param{
 				{Name: "order_id", Type: "string", Required: true},
 				{Name: "quantity", Type: "number", Desc: "new quantity (optional)"},
-				{Name: "price", Type: "number", Desc: "new limit price (optional; omit for market)"},
+				{Name: "price", Type: "number", Desc: "new limit price (required: omitting it is rejected — the official API would convert the order to MARKET)"},
 			}, executeParams...),
 			handler: modifyHandler,
 		},
@@ -171,7 +172,7 @@ func writeOperations() []Operation {
 		},
 		{
 			ID: "modify_conditional_order", Method: "POST", Path: "/api/v1/conditional-orders/{conditionalOrderId}/modify",
-			Category: "order", Summary: "Modify a conditional order. Gated; preview unless execute=true.",
+			Category: "order", Summary: "Modify a WATCHING/PAUSED conditional order. Gated; preview unless execute=true. Returns a new id; the old one stops working.",
 			Write:    true,
 			Mutation: financialMutation("official response only; after a transport error, inspect conditional-order state before retrying"),
 			Params: append([]Param{
@@ -272,7 +273,7 @@ func conditionalModifyHandler(ctx context.Context, d *Deps, args map[string]any)
 	if !execute {
 		return d.Trading.PreviewConditionalModify(intent), nil
 	}
-	return nil, d.Trading.ModifyConditional(ctx, intent, trading.ExecuteOptions{Execute: true, Confirm: confirm})
+	return d.Trading.ModifyConditional(ctx, intent, trading.ExecuteOptions{Execute: true, Confirm: confirm})
 }
 
 func conditionalShapeArgs(args map[string]any) (orderintent.ConditionalShape, error) {
@@ -377,17 +378,22 @@ func placeHandler(ctx context.Context, d *Deps, args map[string]any) (any, error
 	if err != nil {
 		return nil, err
 	}
+	clientOrderID, err := argString(args, "client_order_id")
+	if err != nil {
+		return nil, err
+	}
 	intent, err := orderintent.NormalizePlace(orderintent.PlaceInput{
-		Symbol:       symbol,
-		Market:       market,
-		Side:         side,
-		OrderType:    orderType,
-		Quantity:     quantity,
-		Price:        price,
-		Amount:       amount,
-		CurrencyMode: currencyMode,
-		Fractional:   fractional,
-		TimeInForce:  timeInForce,
+		Symbol:        symbol,
+		Market:        market,
+		Side:          side,
+		OrderType:     orderType,
+		Quantity:      quantity,
+		Price:         price,
+		Amount:        amount,
+		CurrencyMode:  currencyMode,
+		Fractional:    fractional,
+		TimeInForce:   timeInForce,
+		ClientOrderID: clientOrderID,
 	})
 	if err != nil {
 		return nil, err

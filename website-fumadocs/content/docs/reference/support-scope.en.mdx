@@ -3,13 +3,22 @@ title: Support Scope
 description: Coverage vs the official Open API
 ---
 
-**tossctl covers 100% of the official Toss Open API's read & trade scope — and goes beyond.**
-Register an official key and the features it supports are **actually routed through OAuth**;
-the rest go through WTS. See the [Hybrid guide](/en/docs/guide/hybrid-openapi) for setup.
+**Compare implemented official Open API and WTS-only capabilities.** Implementation is not a guarantee of availability: credentials, eligibility, market hours, and server state can restrict calls. See the [Hybrid guide](/en/docs/guide/hybrid-openapi) for setup.
 
 - ✅ supported · ❌ not supported · 🔸 partial · 🆕 added within 30 days or not yet released
-- `Official API` column = coverage per public docs; with an official key, ✅ rows are routed via OAuth
-- Rows where official is ❌ = tossctl-only (always via WTS)
+- The `Official API` column describes the public contract. Actual routing follows each command's policy and configuration.
+- Official ❌ rows are WTS additions or local features; CSV output and preview are not themselves WTS endpoints.
+
+The README's **30+ extra capabilities** count rows below where the official API
+is ❌ and tossctl is ✅, excluding local CSV export, order preview, and experimental
+paper trading. A capability can combine several calls, so this is not a distinct
+endpoint count.
+
+Compared against the [official Open API specification](https://openapi.tossinvest.com/openapi-docs/latest/openapi.json)
+**1.2.15** on 2026-09-12. The official API also
+provides Korean investor-trading data, volume/value/price-change rankings, selected
+market indicators, and batch quotes. These overlap with WTS but differ in scope
+or fields; they are marked partial below and excluded from the extra-capability count.
 
 ## Product domain ≠ access channel
 
@@ -38,6 +47,7 @@ connector are not implemented—not because those APIs do not exist.
 | Command | Description |
 |--------|------|
 | `tossctl init` | Onboarding wizard — step-by-step session, official key, and trading setup |
+| `tossctl openapi setup` | Connect a key via the web login — reuse it, enter a saved secret, or issue a new one (Toss app approval) |
 | `tossctl openapi login` | Register your key (env vars `TOSSCTL_OPENAPI_KEY`/`TOSSCTL_OPENAPI_SECRET` or flags) |
 | `tossctl openapi status` | Diagnose key · token · allowed IPs · routing state |
 | `tossctl openapi test` | Validate connectivity with a real API call |
@@ -47,12 +57,14 @@ connector are not implemented—not because those APIs do not exist.
 
 Use the global `--backend auto|wts|openapi` flag to override routing per request.
 
-## Read-only
+## Reads and settings
+
+Some rows include both reads and changes. `add/remove`, `hide/show`, and watchlist mutations are writes governed by the [Safety Model](/en/docs/guide/safety).
 
 | Feature | Command | Official API | tossctl |
 |------|------|:--:|:--:|
 | Accounts / summary | `account list`, `account summary` | ✅ | ✅ |
-| 🆕 All-account overview | `account overview [--full]` | ❌ | ✅ |
+| All-account overview | `account overview [--full]` | ❌ | ✅ |
 | 🆕 Securities trading settings | `account trading-settings [--account <key>]` (only simple trade is account-specific) | ❌ | ✅ |
 | 🆕 Securities transfer accounts | `account transfer-accounts [--account <key>] [--full]` (masked by default; never initiates a transfer) | ❌ | ✅ |
 | 🆕 Securities access and account restrictions | `account access-status [--account <key>]` (last login, margin freeze, accident-account count; no mutation) | ❌ | ✅ |
@@ -63,28 +75,35 @@ Use the global `--backend auto|wts|openapi` flag to override routing per request
 | Price limits / buy cautions | `quote limits`, `quote warnings` | ✅ | ✅ |
 | Sellable qty / commission | `quote sellable`, `quote commission` | ✅ | ✅ |
 | Quote / candles | `quote get`, `quote chart` | 🔸 | ✅ |
-| Multi-quote / live refresh | `quote batch --live` | ❌ | ✅ |
-| Investor flows | `quote flows` | ❌ | ✅ |
-| Market indices / index detail | `market index [<code\|name>]` (detail includes price feed and trading session) | ❌ | ✅ |
-| Live popularity ranking | `market ranking` | ❌ | ✅ |
-| Net-buy by investor | `market investors` | ❌ | ✅ |
+| Multi-quote / live refresh | `quote batch --live` | 🔸 (batch quotes for up to 200 stocks) | ✅ |
+| Investor flows | `quote flows` (WTS), `quote supply` (official) | 🔸 (Korean daily trading volumes) | ✅ |
+| Market indices / index detail | `market index [<code\|name>]` (WTS), `market indicator` (official) | 🔸 (8 Korean index/bond indicators) | ✅ |
+| Live popularity ranking | `market ranking` (WTS), `market rankings` (official) | 🔸 (volume/value/price-change rankings) | ✅ |
+| 🆕 Net-buy and net-sell by investor | `market investors` (WTS, net-buy only), `market investor-rankings` (official) | ✅ | ✅ |
 | Sector movements & detail | `market sectors`, `market sector <id>` | ❌ | ✅ |
+| Official sector taxonomy, rankings, stocks & ETFs | `sector list`, `sector rankings`, `sector show`, `sector stocks`, `sector etfs` | ✅ | ✅ |
 | Earnings calendar & detail | `market earnings [event-id]` (`--major`: major companies) | ❌ | ✅ |
 | Personalized news briefing | `market briefing` (asset, return, reasoning, news) | ❌ | ✅ |
-| 🆕 Key earnings & economic releases | `market key-events` | ❌ | ✅ |
+| Market, holdings, and watchlist news | `market news --type <scope>` | ❌ | ✅ |
+| Key earnings & economic releases | `market key-events` | ❌ | ✅ |
 | 🆕 Securities stock-accumulation funding status | `accumulate funding-status [--full]` (`banking status` is a deprecated alias; not general Banking/MyData; internal ID omitted) | ❌ | ✅ |
 | 🆕 Notification preferences and status | `notifications list`, `notifications status` (canonical preferences, inbox unread state, and AI-analysis agreement; no mutation) | ❌ | ✅ |
 | Target-price alert read & management | `quote alert list/add/remove` | ❌ | ✅ |
 | Hidden-holding read & management | `portfolio hidden list/hide/show` | ❌ | ✅ |
 | Toss AI signals | `market signals`, `market signal <symbol>` | ❌ | ✅ |
+| Stock-move explanations and signal cards | `quote reasoning`, `quote reasons`, `quote signals` | ❌ | ✅ |
 | Screener | `market screener` | ❌ | ✅ |
+| US-options expiries and chains | `quote options <symbol> [--expiry <date>]` (no prices; read-only) | ❌ | ✅ |
 | Dividend report | `portfolio dividends` | ❌ | ✅ |
+| Deposit-interest payment history | `account interest --year N` | ❌ | ✅ |
+| Expected stock-lending income and rankings | `lending expected`, `lending top` (read-only) | ❌ | ✅ |
 | Cumulative realized profit | `profit` | ❌ | ✅ |
 | Overseas transfer income (tax) | `tax overseas --year N` | ❌ | ✅ |
+| RIA tax-saving report | `tax ria` | ❌ | ✅ |
 | Stock accumulation 📱 | `accumulate list/status` | ❌ *(no web UI; found in Securities mobile UI, then WTS-verified)* | ✅ |
 | Community rankings | `community rankings` | ❌ | ✅ |
 | Watchlist read & management | `watchlist ...` | ❌ | ✅ |
-| Transaction ledger / cash overview | `transactions list/overview` | ❌ | ✅ |
+| 🆕 Transaction ledger / cash overview | `transactions list/overview` (WTS, per market with names and balances), `transactions ledger` (official, KR and US combined, by settlement date) | 🔸 (ledger only, no cash overview) | ✅ |
 | CSV export | `export ...` | ❌ | ✅ |
 
 ## Trading
@@ -101,6 +120,12 @@ Use the global `--backend auto|wts|openapi` flag to override routing per request
 <Callout type="info" title="Fractional sell (beta)">
   Implements the **US market fractional-quantity SELL** added in official Open API 1.1.5 (`order place --fractional --side sell --qty 0.5`, up to 6 decimals). Contract-tested, but **not yet live-verified** — run `order preview` before any live trade. Fractional buy remains amount-based (`--amount`).
 </Callout>
+
+## Experimental US-options paper trading
+
+Hidden by default; opt in with `tossctl config experimental paper-trading --enable`. CLI commands include `paper status/init/deposit`, `paper order place/cancel/live-preview`, and `paper orders pending/completed/cancel-all`. MCP gains eight operations and monitor gains four probes.
+
+Observations from 2026-09-03 verified simulated order creation/cancellation but recorded initialization 500s and inconsistent education state. This does not establish stability or availability to every user. Check `rolling_features` in the WTS inventory below for current observations. Paper and live authorization remain separate.
 
 ## Verification basis
 

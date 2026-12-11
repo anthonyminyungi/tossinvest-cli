@@ -20,6 +20,7 @@ import (
 	"io"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/JungHoonGhae/tossinvest-cli/internal/client"
@@ -70,27 +71,30 @@ func (c *Client) Official() *official.Client {
 // route is the single decision point. It is intentionally backend-agnostic
 // (takes two closures, never touches c.off itself beyond the nil check) so the
 // routing logic is unit-testable without any real client.
-func route[T any](c *Client, official func() (T, error), wts func() (T, error)) (T, error) {
-	if c.off == nil || c.pol.Prefer == routing.WTS {
+func route[T any](c *Client, officialCall func() (T, error), wts func() (T, error)) (T, error) {
+	if c.Official() == nil {
 		return wts()
 	}
-	v, err := official()
+	v, err := officialCall()
 	if err == nil {
 		// Happy path is silent on purpose: a "via official" line on every call
 		// would spam stderr.
 		return v, nil
 	}
-	if c.pol.Fallback && officialShouldFallback(err) {
-		fmt.Fprintf(c.stderr, "tossctl: official path unavailable, falling back to web session (%v)\n", err)
-		return wts()
+	if c.pol.Fallback && official.ShouldFallback(err) {
+		if c.stderr != nil {
+			fmt.Fprintf(c.stderr, "tossctl: official path unavailable, falling back to web session (%v)\n", err)
+		}
+		wv, werr := wts()
+		if werr != nil {
+			// Both paths failed: join so the caller sees the original
+			// cause AND the fallback failure (not just ErrNoSession).
+			return wv, errors.Join(err, werr)
+		}
+		return wv, nil
 	}
 	return v, err // official's domain error — no fallback.
 }
-
-// officialShouldFallback is a thin alias so route reads cleanly; it reports
-// whether err indicates the official API is unavailable (transient/auth/etc.)
-// rather than a domain error like 404.
-func officialShouldFallback(err error) bool { return official.ShouldFallback(err) }
 
 // officialSymbolPattern mirrors the official API's own symbol validation —
 // `^[A-Za-z0-9.,\-]+$`, taken verbatim from the `rule: Pattern` it returns on a
@@ -201,10 +205,26 @@ func (c *Client) GetTrades(ctx context.Context, symbol string, count int) (domai
 		func() (domain.TradeList, error) { return c.Client.GetTrades(ctx, symbol, count) })
 }
 
-// GetChart routes to off.Candles (no before-cursor, unadjusted).
+// officialSupportedChart reports whether the official candles endpoint can
+// serve this request: it accepts only the 1m/1d intervals with at most 200
+// bars. Anything else earns a 400, which is a domain error with no WTS
+// fallback — so those requests go straight to WTS instead of failing.
+func officialSupportedChart(interval string, count int) bool {
+	if interval != "1m" && interval != "1d" {
+		return false
+	}
+	return count <= 200
+}
+
+// GetChart routes to off.Candles when the official endpoint supports the
+// request (1m/1d, ≤200 bars, adjusted like the WTS path); otherwise straight
+// to WTS. No before-cursor is passed on the official path.
 func (c *Client) GetChart(ctx context.Context, symbol, interval string, count int) (domain.Chart, error) {
+	if !officialSupportedChart(interval, count) {
+		return c.Client.GetChart(ctx, symbol, interval, count)
+	}
 	return routeSymbol(c, symbol,
-		func() (domain.Chart, error) { return c.off.Candles(ctx, symbol, interval, count, "", false) },
+		func() (domain.Chart, error) { return c.off.Candles(ctx, symbol, interval, count, "", true) },
 		func() (domain.Chart, error) { return c.Client.GetChart(ctx, symbol, interval, count) })
 }
 
@@ -357,8 +377,28 @@ func (c *Client) CreateConditionalOrder(ctx context.Context, intent orderintent.
 	})
 }
 
-// ModifyConditionalOrder modifies a conditional order. official-only.
-func (c *Client) ModifyConditionalOrder(ctx context.Context, intent orderintent.ConditionalModifyIntent) error {
+// InvestorTradingRankings serves the official investor ranking. official-only:
+// the WTS GetInvestorRankings has names and quotes but no net-sell lists, so
+// neither can stand in for the other.
+func (c *Client) InvestorTradingRankings(ctx context.Context, count int) (domain.InvestorTradingRankings, error) {
+	return officialOnly(c, func(off *official.Client) (domain.InvestorTradingRankings, error) {
+		return off.InvestorTradingRankings(ctx, count)
+	})
+}
+
+// TransactionLedger serves one page of the official transaction ledger.
+// official-only: the WTS ListTransactions is per market, filtered by
+// transaction date with numeric categories, and carries names and balances, so
+// neither can stand in for the other.
+func (c *Client) TransactionLedger(ctx context.Context, filter official.TransactionsFilter) (domain.LedgerTransactionList, error) {
+	return officialOnly(c, func(off *official.Client) (domain.LedgerTransactionList, error) {
+		return off.Transactions(ctx, filter)
+	})
+}
+
+// ModifyConditionalOrder modifies a conditional order. official-only. The
+// returned ref is the replacement order; intent.ID is invalid afterwards.
+func (c *Client) ModifyConditionalOrder(ctx context.Context, intent orderintent.ConditionalModifyIntent) (domain.ConditionalOrderRef, error) {
 	body := official.ConditionalModifyBody{
 		Type: string(intent.Type), Quantity: fmtDec(intent.Quantity), OrderType: string(intent.OrderType),
 		ExpireDate: intent.ExpireDate, First: officialLeg(intent.First), ConfirmHighValueOrder: intent.ConfirmHighValue,
@@ -367,9 +407,15 @@ func (c *Client) ModifyConditionalOrder(ctx context.Context, intent orderintent.
 		s := officialLeg(*intent.Second)
 		body.Second = &s
 	}
-	return officialOnlyDo(c, func(off *official.Client) error {
+	ref, err := officialOnly(c, func(off *official.Client) (domain.ConditionalOrderRef, error) {
 		return off.ModifyConditionalOrder(ctx, intent.ID, body)
 	})
+	var apiErr *official.APIError
+	if errors.As(err, &apiErr) && apiErr.Code == 422 && strings.Contains(apiErr.Body, `"modify-restricted"`) {
+		// The broker's own message ("해당 주문은 정정할 수 없습니다.") gives no reason or way out.
+		return ref, fmt.Errorf("%w\n  only WATCHING or PAUSED conditional orders can be modified; check its status with `tossctl order conditional get %s`\n  once triggered (ORDERING/ORDERED), cancel it and place a new one. Canceling does NOT cancel the order it already submitted; cancel that with `tossctl order cancel`", err, intent.ID)
+	}
+	return ref, err
 }
 
 func fmtDec(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
@@ -457,4 +503,30 @@ func (c *Client) ListStocks(ctx context.Context, market, status, securityType st
 	return officialOnly(c, func(off *official.Client) (domain.StockUniverse, error) {
 		return off.ListStocks(ctx, market, status, securityType, commonShareOnly)
 	})
+}
+
+// Official sector taxonomy (spec 1.2.24). Official-only: the WTS TICS tree
+// (GetSectors/GetSectorDetail) uses different ids and is not a fallback.
+func (c *Client) Sectors(ctx context.Context) (domain.SectorCatalog, error) {
+	return officialOnly(c, func(off *official.Client) (domain.SectorCatalog, error) { return off.Sectors(ctx) })
+}
+
+func (c *Client) Sector(ctx context.Context, id, market string) (domain.SectorProfile, error) {
+	return officialOnly(c, func(off *official.Client) (domain.SectorProfile, error) { return off.Sector(ctx, id, market) })
+}
+
+func (c *Client) SectorRankings(ctx context.Context, rankingType, market, duration string) (domain.SectorRankings, error) {
+	return officialOnly(c, func(off *official.Client) (domain.SectorRankings, error) {
+		return off.SectorRankings(ctx, rankingType, market, duration)
+	})
+}
+
+func (c *Client) SectorStocks(ctx context.Context, id, market string) (domain.SectorConstituents, error) {
+	return officialOnly(c, func(off *official.Client) (domain.SectorConstituents, error) {
+		return off.SectorStocks(ctx, id, market)
+	})
+}
+
+func (c *Client) SectorETFs(ctx context.Context, id, market string) (domain.SectorETFs, error) {
+	return officialOnly(c, func(off *official.Client) (domain.SectorETFs, error) { return off.SectorETFs(ctx, id, market) })
 }

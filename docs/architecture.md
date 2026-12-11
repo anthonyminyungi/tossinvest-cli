@@ -23,6 +23,7 @@ application core + 로컬 상태 파일`로 나뉩니다. 일반 Toss Banking/My
 - opt-in 미국 옵션 모의투자: 격리 원장 조회·주문과 실주문 preview 전환
 - `orders completed`, `order show <id>` 기반 주문 상태 조회
 - 거래내역 ledger: `transactions list/overview` — 매매/입출금/배당/주식입출고 + 현금 overview (KR/US, table/JSON/CSV, 200일 캡)
+  - 공식 Open API 거래내역: `transactions ledger` — 결제일 기준 국내·미국 통합 목록, 한 페이지씩 커서로 (공식 키 필요)
 - 실시간 푸시: `push listen` — 토스 SSE 채널(`sse-message.tossinvest.com`) 구독으로 주문/가격/보유종목 변경 알림을 JSONL 스트림으로 출력 (이벤트 분류는 [`docs/reverse-engineering/push-events.md`](reverse-engineering/push-events.md))
 - 거래 베타
   - `US/KR buy/sell limit` + `US fractional (market)`
@@ -322,6 +323,7 @@ sequenceDiagram
 |---|---|---|
 | `config.json` | 거래 기능 허용 여부 | `0o600` |
 | `session.json` | 브라우저에서 가져온 세션 (쿠키 + storage) | `0o600` |
+| `history.sqlite` | 명시적으로 수집한 WTS 보유·거래내역, 수집 범위·완전성, 오프라인 조회·비교 | `0o600` |
 | `trading-lineage.json` | amend/cancel 후 order ref 추적 | `0o600` |
 
 상태 디렉토리 (`~/Library/Application Support/tossctl/` 등)는 `0o700` 으로 생성되어 같은 호스트의 다른 사용자가 목록 조회 못함. 기존 v0.4.0 이전에 생성된 디렉토리는 `0o755`로 남아있을 수 있으므로 `tossctl doctor --report` 의 `file_modes` 항목에서 확인 + 필요 시 `chmod 0700` 수동 정리.
@@ -350,6 +352,8 @@ sequenceDiagram
 | `internal/monitor` | 레지스트리 파생 및 CLI 전용 read probe 실행 |
 | `internal/orderintent` | canonical input, confirm token |
 | `internal/session` | session.json 저장 |
+| `internal/history` | 확인 토큰·동시 쓰기 검증, SQLite 수집본 저장·검색·비교 |
+| `internal/briefing` | 보유 종목 관련 조회 집계·부분 실패 표시 |
 | `internal/output` | table/json/csv 렌더링 |
 | `docs/reverse-engineering` | read-only discovery 문서 |
 | `docs/trading` | trading discovery 문서 |

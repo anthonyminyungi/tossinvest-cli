@@ -3,13 +3,13 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"time"
 
 	tossclient "github.com/JungHoonGhae/tossinvest-cli/internal/client"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/config"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/hiddenholding"
+	"github.com/JungHoonGhae/tossinvest-cli/internal/history"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/hybrid"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/mcp"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/official"
@@ -20,7 +20,6 @@ import (
 	"github.com/JungHoonGhae/tossinvest-cli/internal/routing"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/session"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/trading"
-	"github.com/JungHoonGhae/tossinvest-cli/internal/updatecheck"
 	"github.com/JungHoonGhae/tossinvest-cli/internal/version"
 	watchlistservice "github.com/JungHoonGhae/tossinvest-cli/internal/watchlist"
 	"github.com/spf13/cobra"
@@ -30,7 +29,7 @@ func mcpOfficialBackends(cfg config.File, creds *official.Credentials, tokenFile
 	if creds == nil || !cfg.OpenAPI.Enabled || prefer == routing.WTS {
 		return nil, nil
 	}
-	officialClient := official.New(*creds, tokenFile)
+	officialClient := official.New(*creds, tokenFile, official.WithAccountSeq(cfg.OpenAPI.AccountSeq))
 	tradingSvc := trading.NewService(cfg.Trading, mcp.OfficialBroker{Client: officialClient}).
 		WithLineage(orderlineage.NewService(lineageFile))
 	return officialClient, tradingSvc
@@ -56,7 +55,7 @@ func newMCPCmd(opts *rootOptions) *cobra.Command {
 			"only the isolated paper environment. Every write publishes its risk, reversibility, " +
 			"approval, and verification policy. Live order mutations follow the same config " +
 			"gate and execute/confirm flow as `tossctl order` and use the official " +
-			"API only (no WTS). Needs at least one credential: `tossctl openapi login` " +
+			"API only (no WTS). Local history and catalog discovery work without credentials. Remote operations need `tossctl openapi login` " +
 			"(official) and/or `tossctl auth login` (WTS web session).",
 		Annotations:  map[string]string{"source": "both"},
 		Args:         cobra.NoArgs,
@@ -99,10 +98,6 @@ func newMCPCmd(opts *rootOptions) *cobra.Command {
 				wtsClient = tossclient.New(tossclient.Config{Session: sess, TradingPolicy: cfg.Trading})
 			}
 
-			if officialClient == nil && wtsClient == nil {
-				return fmt.Errorf("no credentials found; run `tossctl openapi login` (official API) and/or `tossctl auth login` (WTS web session) first")
-			}
-
 			// Hybrid router — the same official→WTS fallback the CLI applies, so
 			// agents and humans resolve a read the same way. hybrid embeds the WTS
 			// client, so it needs a non-nil one even when no session exists; the
@@ -122,7 +117,12 @@ func newMCPCmd(opts *rootOptions) *cobra.Command {
 			if sess != nil {
 				ipManager = openapiip.NewService(routed, openapiip.NewHTTPResolver(nil, ""))
 			}
+			historyFile, err := historyPath(opts)
+			if err != nil {
+				return err
+			}
 			server := mcp.NewServer(officialClient, routed, mcp.Services{
+				History:        history.New(historyFile, routedWTS),
 				Trading:        tradingSvc,
 				OpenAPIIP:      ipManager,
 				PriceAlerts:    pricealert.NewService(routed),
@@ -137,18 +137,17 @@ func newMCPCmd(opts *rootOptions) *cobra.Command {
 			server.SetAuthStatus(authSnapshot(sess, officialClient, tokenFile))
 
 			// MCP-only users never see the CLI's stderr update notices, so surface
-			// "update available" through the initialize `instructions` (the agent can
-			// relay it). Bounded + cached; a network failure is silent.
-			if cachePath, perr := resolveUpdateCachePath(opts); perr == nil {
-				checkCtx, cancel := context.WithTimeout(cmd.Context(), 2*time.Second)
-				latest := updatecheck.New(cachePath).LatestStable(checkCtx)
-				cancel()
+			// "update available" through the initialize `instructions` and, for a
+			// release published while this long-running server is up, on a later
+			// tool result (the agent relays it). Honors update_check.enabled;
+			// bounded and cached; a network failure is silent.
+			if checker := newUpdateChecker(opts); checker != nil && (officialClient != nil || sess != nil) {
 				cur := version.Current().Version
-				if updatecheck.IsNewer(latest, cur) {
-					server.AppendInstructions(fmt.Sprintf(
-						"Update available: tossctl v%s (this server runs v%s). Tell the user they can update with `brew upgrade tossctl` or `tossctl update`, then restart this MCP server to pick it up.",
-						latest, cur))
-				}
+				notifier := newMCPUpdateNotifier(checker, cur, updateActionHint(cur))
+				checkCtx, cancel := context.WithTimeout(cmd.Context(), 2*time.Second)
+				server.AppendInstructions(notifier.startup(checkCtx))
+				cancel()
+				server.SetUpdateNotice(notifier.perCall)
 			}
 
 			// Serve blocks until stdin reaches EOF (host closed the pipe).

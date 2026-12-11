@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -83,6 +84,28 @@ func TestOpenAPILoginSavesCredentialsAndMasksKey(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("want 0600, got %v", fi.Mode().Perm())
+	}
+}
+
+// TestOpenAPILoginDropsTokenCache guards issue #10: new credentials must never
+// inherit the previous key's token.
+func TestOpenAPILoginDropsTokenCache(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "openapi-token.json")
+	if err := os.WriteFile(tokenFile, []byte(`{"access_token":"OLD"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := &rootOptions{configDir: dir}
+	cmd := newOpenAPICmd(opts)
+	cmd.SetArgs([]string{"login", "--key", "k", "--secret", "s"})
+	cmd.SetOut(&bytes.Buffer{})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := os.Stat(tokenFile); !os.IsNotExist(err) {
+		t.Fatal("login must delete the previous token cache")
 	}
 }
 
@@ -601,5 +624,33 @@ func TestBuildStatusReportJSONFields(t *testing.T) {
 	// Masked key must not contain the full key
 	if strings.Contains(got, "9I24L3TIMVtestZJaVLA") {
 		t.Error("full API key must not appear in JSON output")
+	}
+}
+
+func TestBuildStatusReportAccountSeq(t *testing.T) {
+	t.Parallel()
+	in := statusInputs{
+		creds:                &official.Credentials{APIKey: "k", SecretKey: "s"},
+		probe:                probeResult{OK: true, Message: "ok"},
+		accountSeq:           55,
+		accountSeqConfigured: false,
+	}
+	r := buildStatusReport(in)
+	if r.AccountSeq != 55 || r.AccountSeqNote != "single account auto-resolved" {
+		t.Fatalf("unexpected account display: %+v", r)
+	}
+	if got := accountSeqLabel(r); got != "55 (single account auto-resolved)" {
+		t.Fatalf("unexpected account label: %q", got)
+	}
+
+	in.accountSeqConfigured = true
+	if got := accountSeqLabel(buildStatusReport(in)); got != "55 (from openapi.account_seq)" {
+		t.Fatalf("unexpected configured label: %q", got)
+	}
+
+	in.accountSeq, in.accountSeqErr = 0, errors.New("boom")
+	r = buildStatusReport(in)
+	if r.AccountSeq != 0 || r.AccountSeqNote != "lookup failed: boom" {
+		t.Fatalf("lookup failure must degrade gracefully: %+v", r)
 	}
 }

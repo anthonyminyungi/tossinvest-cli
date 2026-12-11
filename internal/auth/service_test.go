@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,6 +235,69 @@ func TestStatusRefreshesServerExpiresAt(t *testing.T) {
 	}
 }
 
+// TestRefreshAndSaveMergesOntoFreshSession guards issue #17: a concurrent
+// login between our read and our write must not be clobbered — only the
+// caller's field is layered onto the newest stored session.
+func TestRefreshAndSaveMergesOntoFreshSession(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "session.json")
+	store := session.NewFileStore(path)
+	if err := store.Save(ctx, &session.Session{Cookies: map[string]string{"SESSION": "old"}}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(store, path, Options{})
+
+	// Concurrent login replaces the cookies after our read...
+	if err := store.Save(ctx, &session.Session{Cookies: map[string]string{"SESSION": "new"}}); err != nil {
+		t.Fatal(err)
+	}
+	expiry := mustTime(t, "2026-05-13T07:03:20+09:00")
+	if err := svc.refreshAndSave(ctx, func(fresh *session.Session) {
+		fresh.ServerExpiresAt = &expiry
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stored, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Cookies["SESSION"] != "new" {
+		t.Fatalf("concurrent login cookies must survive, got %+v", stored)
+	}
+	if stored.ServerExpiresAt == nil || !stored.ServerExpiresAt.Equal(expiry) {
+		t.Fatalf("update must land on the fresh session, got %+v", stored)
+	}
+}
+
+// TestRefreshAndSaveDoesNotResurrectAfterClear guards issue #17: extending or
+// refreshing right after a concurrent logout must fail instead of recreating
+// a live-looking session file.
+func TestRefreshAndSaveDoesNotResurrectAfterClear(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "session.json")
+	store := session.NewFileStore(path)
+	if err := store.Save(ctx, &session.Session{Cookies: map[string]string{"SESSION": "s"}}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(store, path, Options{})
+
+	if err := store.Clear(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expiry := mustTime(t, "2026-05-13T07:03:20+09:00")
+	if err := svc.refreshAndSave(ctx, func(fresh *session.Session) {
+		fresh.ServerExpiresAt = &expiry
+	}); !errors.Is(err, session.ErrNoSession) {
+		t.Fatalf("must refuse on missing session, got %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("cleared session file must stay gone")
+	}
+}
+
 func TestDefaultLoginConfigHonorsExplicitPythonOverride(t *testing.T) {
 	t.Setenv("TOSSCTL_AUTH_HELPER_PYTHON", "/custom/path/to/python")
 	t.Setenv("UV_TOOL_DIR", "")
@@ -293,6 +357,51 @@ func TestDefaultLoginConfigFallsBackToPlatformPython(t *testing.T) {
 	}
 }
 
+// TestResolveDefaultHelperDirIgnoresCWD guards issue #16: a planted
+// ./auth-helper directory must never be picked up implicitly — the default
+// resolution only considers binary-anchored locations.
+func TestResolveDefaultHelperDirIgnoresCWD(t *testing.T) {
+	planted := filepath.Join(t.TempDir(), "auth-helper")
+	if err := os.MkdirAll(planted, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(filepath.Dir(planted)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(cwd); err != nil {
+			t.Fatalf("restore cwd: %v", err)
+		}
+	})
+
+	got := resolveDefaultHelperDir()
+	if got == "auth-helper" || !filepath.IsAbs(got) {
+		t.Fatalf("default resolution must never be CWD-relative, got %q", got)
+	}
+	if got == planted {
+		t.Fatalf("planted CWD helper dir must not be selected implicitly, got %q", got)
+	}
+}
+
+// TestPythonLoginRunnerRejectsMissingModule: executing without verifying the
+// module lives in the configured directory would run whatever Python resolves
+// — including a planted package. Refuse with a pointer to the explicit env var.
+func TestPythonLoginRunnerRejectsMissingModule(t *testing.T) {
+	cfg := LoginConfig{
+		PythonBin:        "definitely-not-a-python",
+		HelperDir:        t.TempDir(), // no tossctl_auth_helper package inside
+		StorageStatePath: filepath.Join(t.TempDir(), "state.json"),
+	}
+	_, err := PythonLoginRunner{}.Login(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "TOSSCTL_AUTH_HELPER_DIR") {
+		t.Fatalf("expected missing-module refusal naming the env var, got %v", err)
+	}
+}
+
 func mustTime(t *testing.T, value string) time.Time {
 	t.Helper()
 
@@ -302,4 +411,57 @@ func mustTime(t *testing.T, value string) time.Time {
 	}
 
 	return parsed
+}
+
+// Phone login identity must reach the helper only through the environment
+// (argv is visible to every local user via ps), and the helper must run in
+// phone + headless mode. Dummy identity only.
+func TestPythonLoginRunnerPassesPhoneLoginViaEnvOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell only")
+	}
+	helperDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(helperDir, "tossctl_auth_helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(helperDir, "tossctl_auth_helper", "__main__.py"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(t.TempDir(), "record")
+	fakePython := filepath.Join(t.TempDir(), "python")
+	script := "#!/bin/sh\n" +
+		"printf 'ARGS %s\\n' \"$*\" > " + record + "\n" +
+		"printf 'ENV %s|%s|%s\\n' \"$TOSSCTL_LOGIN_NAME\" \"$TOSSCTL_LOGIN_BIRTH\" \"$TOSSCTL_LOGIN_PHONE\" >> " + record + "\n" +
+		"echo '{\"status\":\"ok\",\"storage_state_path\":\"x\"}'\n"
+	if err := os.WriteFile(fakePython, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoginConfig{
+		PythonBin:        fakePython,
+		HelperDir:        helperDir,
+		StorageStatePath: filepath.Join(t.TempDir(), "state.json"),
+		Phone:            &PhoneLogin{Name: "홍길동", Birth: "900101", Number: "01000000000"},
+	}
+	if _, err := (PythonLoginRunner{}).Login(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	args := strings.SplitN(got, "\n", 2)[0]
+	for _, want := range []string{"--phone", "--headless"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("helper args missing %s: %q", want, args)
+		}
+	}
+	for _, pii := range []string{"홍길동", "900101", "01000000000"} {
+		if strings.Contains(args, pii) {
+			t.Fatalf("personal data leaked into argv: %q", args)
+		}
+	}
+	if !strings.Contains(got, "ENV 홍길동|900101|01000000000") {
+		t.Fatalf("phone login identity must arrive via env, got %q", got)
+	}
 }

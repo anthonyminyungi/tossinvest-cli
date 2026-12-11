@@ -2,6 +2,7 @@ package orderintent
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -23,6 +24,11 @@ type PlaceIntent struct {
 	// TimeInForce is the order's validity condition. Empty means DAY (the
 	// server default) and is what every order used before this field existed.
 	TimeInForce string `json:"time_in_force,omitempty"`
+	// ClientOrderID is the caller's optional idempotency key (official API
+	// only). Reusing it within 10 minutes makes the server return the first
+	// order instead of creating another — so it is never derived from the
+	// order fields: two deliberate identical orders must stay two orders.
+	ClientOrderID string `json:"client_order_id,omitempty"`
 }
 
 type CancelIntent struct {
@@ -51,7 +57,11 @@ type PlaceInput struct {
 	CurrencyMode string
 	Fractional   bool
 	TimeInForce  string
+	// ClientOrderID: optional idempotency key, see PlaceIntent.
+	ClientOrderID string
 }
+
+var clientOrderIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,36}$`)
 
 func NormalizePlace(input PlaceInput) (PlaceIntent, error) {
 	symbol := strings.TrimSpace(strings.ToUpper(input.Symbol))
@@ -66,22 +76,33 @@ func NormalizePlace(input PlaceInput) (PlaceIntent, error) {
 	orderType := normalizeDefault(input.OrderType, "limit")
 	fractional := input.Fractional
 
-	// Fractional orders must be market orders
-	if fractional && orderType == "limit" {
+	// Fractional orders must be market orders. An explicit limit type is
+	// rejected instead of silently rewritten to market with the price
+	// dropped (that would execute at whatever the market bears while the
+	// caller believes they have price protection). An omitted type still
+	// defaults to market: fractional orders have no limit form.
+	if fractional {
+		if strings.EqualFold(strings.TrimSpace(input.OrderType), "limit") {
+			return PlaceIntent{}, fmt.Errorf("fractional orders must be market orders, not limit")
+		}
 		orderType = "market"
 	}
 
 	intent := PlaceIntent{
-		Symbol:       symbol,
-		Market:       normalizeDefault(input.Market, "us"),
-		Side:         side,
-		OrderType:    orderType,
-		Quantity:     input.Quantity,
-		Price:        input.Price,
-		Amount:       input.Amount,
-		CurrencyMode: normalizeCurrencyMode(input.CurrencyMode),
-		Fractional:   fractional,
-		TimeInForce:  strings.ToUpper(strings.TrimSpace(input.TimeInForce)),
+		Symbol:        symbol,
+		Market:        normalizeDefault(input.Market, "us"),
+		Side:          side,
+		OrderType:     orderType,
+		Quantity:      input.Quantity,
+		Price:         input.Price,
+		Amount:        input.Amount,
+		CurrencyMode:  normalizeCurrencyMode(input.CurrencyMode),
+		Fractional:    fractional,
+		TimeInForce:   strings.ToUpper(strings.TrimSpace(input.TimeInForce)),
+		ClientOrderID: strings.TrimSpace(input.ClientOrderID),
+	}
+	if intent.ClientOrderID != "" && !clientOrderIDPattern.MatchString(intent.ClientOrderID) {
+		return PlaceIntent{}, fmt.Errorf("client order id must be 1-36 characters of letters, digits, '-' or '_'")
 	}
 
 	// A Korean stock code (6 digits, optionally A-prefixed) is never a valid US
@@ -111,6 +132,9 @@ func NormalizePlace(input PlaceInput) (PlaceIntent, error) {
 		// accepted only for US MARKET SELL, up to 6 decimal places.
 		intent.Price = 0
 		if intent.Side == "sell" {
+			if math.IsNaN(intent.Quantity) || math.IsInf(intent.Quantity, 0) {
+				return PlaceIntent{}, fmt.Errorf("quantity must be a finite number for fractional sell orders")
+			}
 			if intent.Quantity <= 0 {
 				return PlaceIntent{}, fmt.Errorf("quantity must be greater than zero for fractional sell orders")
 			}
@@ -119,20 +143,35 @@ func NormalizePlace(input PlaceInput) (PlaceIntent, error) {
 			}
 			intent.Amount = 0
 		} else {
+			if math.IsNaN(intent.Amount) || math.IsInf(intent.Amount, 0) {
+				return PlaceIntent{}, fmt.Errorf("amount must be a finite number for fractional buy orders")
+			}
 			if intent.Amount <= 0 {
 				return PlaceIntent{}, fmt.Errorf("amount must be greater than zero for fractional buy orders")
 			}
 			intent.Quantity = 0
 		}
 	} else {
+		if math.IsNaN(intent.Quantity) || math.IsInf(intent.Quantity, 0) {
+			return PlaceIntent{}, fmt.Errorf("quantity must be a finite number")
+		}
 		if intent.Quantity <= 0 {
 			return PlaceIntent{}, fmt.Errorf("quantity must be greater than zero")
+		}
+		if intent.Quantity != math.Trunc(intent.Quantity) {
+			return PlaceIntent{}, fmt.Errorf("quantity must be a whole number of shares (fractional orders use --fractional)")
+		}
+		if math.IsNaN(intent.Price) || math.IsInf(intent.Price, 0) {
+			return PlaceIntent{}, fmt.Errorf("price must be a finite number")
 		}
 		if intent.OrderType == "limit" && intent.Price <= 0 {
 			return PlaceIntent{}, fmt.Errorf("price must be greater than zero for limit orders")
 		}
 		if intent.OrderType == "market" {
 			intent.Price = 0
+		}
+		if math.IsNaN(intent.Amount) || math.IsInf(intent.Amount, 0) {
+			return PlaceIntent{}, fmt.Errorf("amount must be a finite number")
 		}
 	}
 
@@ -231,6 +270,9 @@ func CanonicalPlace(intent PlaceIntent) string {
 	// 자기만의 토큰을 받는다 — DAY 로 미리보기해 얻은 토큰으로 OPG 를 낼 수 없다.
 	if intent.TimeInForce != "" && intent.TimeInForce != "DAY" {
 		fields["time_in_force"] = intent.TimeInForce
+	}
+	if intent.ClientOrderID != "" {
+		fields["client_order_id"] = intent.ClientOrderID
 	}
 	return canonicalString("place", fields)
 }

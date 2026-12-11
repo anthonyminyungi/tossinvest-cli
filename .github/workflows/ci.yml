@@ -5,7 +5,10 @@ on:
     branches:
       - main
       - "analysis/**"
-      - "automation/**"
+    # Release tags: the release workflow gates publishing on this CI run
+    # being green for the tagged commit (issue #20).
+    tags:
+      - "v*"
   pull_request:
   workflow_dispatch:
 
@@ -23,7 +26,21 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Auto-dev scope guard
+        # Unattended development (docs/automation/auto-dev.md) must not merge
+        # changes to order/trading writes, CI/release, install/self-update,
+        # the auth helper, dependencies, or the automation itself. Runs the
+        # BASE branch's guard so a PR cannot weaken the check it is judged by.
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'auto-dev/')
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --quiet origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          git fetch --no-tags --quiet --unshallow origin || true
+          git show "origin/$BASE_REF:tools/auto_dev_guard.sh" > "$RUNNER_TEMP/auto_dev_guard.sh"
+          bash "$RUNNER_TEMP/auto_dev_guard.sh" "origin/$BASE_REF" HEAD
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -31,12 +48,12 @@ jobs:
           go-version-file: go.mod
 
       - name: Set up Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
 
@@ -60,10 +77,44 @@ jobs:
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           actionlint
           bash -n tools/open_automation_pr.sh
-          bash -n tools/codex_api_analysis.sh
+          bash -n tools/approve_automation_ci.sh
+          bash -n tools/api_change_analysis.sh
 
       - name: Build CLI
         run: make build
+
+      # The tossctl agent skill ships a generated operation catalog. Enforce it
+      # tracks the ops registry so adding/renaming an operation can't silently
+      # leave the skill stale — regenerate with `python3 tools/build_skill.py`.
+      - name: 에이전트 스킬 동기화 체크
+        run: python3 tools/build_skill.py --check --bin bin/tossctl
+
+      # Exercise the same multi-file archive format used by releases without
+      # publishing a release or uploading credentials/build directories.
+      # NOTE: keep at least two paths from different directories. With a single
+      # file upload-artifact collapses the archive root to its dirname, so the
+      # download no longer contains schemas/config.schema.json (regression
+      # introduced with the VERSION removal in #46).
+      - name: Check release artifact upload compatibility
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-format-smoke
+          archive: true
+          retention-days: 1
+          path: |
+            bin/tossctl
+            schemas/config.schema.json
+      - name: Check release artifact download compatibility
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-format-smoke
+          path: ${{ runner.temp }}/tossctl-artifact-smoke
+      - name: Verify archived files round-trip
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/tossctl-artifact-smoke
+        run: |
+          cmp bin/tossctl "$ARTIFACT_DIR/bin/tossctl"
+          cmp schemas/config.schema.json "$ARTIFACT_DIR/schemas/config.schema.json"
 
       - name: Install website dependencies
         working-directory: website-fumadocs
@@ -82,6 +133,20 @@ jobs:
         working-directory: website-fumadocs
         run: pnpm build
 
+      - name: Check rendered documentation and localized resources
+        working-directory: website-fumadocs
+        run: |
+          pnpm start --hostname localhost --port 3000 > /tmp/tossctl-docs-server.log 2>&1 &
+          docs_server_pid=$!
+          trap 'kill "$docs_server_pid" 2>/dev/null || true' EXIT
+          for _attempt in {1..30}; do
+            if curl --silent --fail http://localhost:3000/llms.txt > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          pnpm check:docs || { cat /tmp/tossctl-docs-server.log; exit 1; }
+
       - name: Review dependency changes
         if: github.event_name == 'pull_request'
         uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
@@ -89,7 +154,10 @@ jobs:
           fail-on-severity: high
 
       - name: Check auth helper syntax
-        run: python -m compileall auth-helper
+        run: |
+          python -m compileall auth-helper
+          # The helper's unit tests need no browser or playwright install.
+          python -m unittest discover -s auth-helper/tests
 
       - name: WTS 카탈로그 분류기 sanity
         run: python -m py_compile tools/wts_endpoints.py tools/update_new_markers.py
@@ -101,6 +169,7 @@ jobs:
       # 해시 시드를 바꿔 두 번 돌린다 — 비결정성 사고가 프로세스 간 차이였다.
       - name: 카탈로그 도구 테스트
         run: |
+          python3 -m pip install --disable-pip-version-check brotli==1.2.1
           PYTHONHASHSEED=0 python3 -m unittest discover -s tools/tests
           PYTHONHASHSEED=1 python3 -m unittest discover -s tools/tests
 

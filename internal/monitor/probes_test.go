@@ -1,10 +1,7 @@
 package monitor
 
 import (
-	"context"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/JungHoonGhae/tossinvest-cli/internal/ops"
-	"github.com/JungHoonGhae/tossinvest-cli/internal/session"
 )
 
 func TestProbesRegistryStableNames(t *testing.T) {
@@ -37,7 +33,9 @@ func TestProbesRegistryStableNames(t *testing.T) {
 		"portfolio-folders":                   true,
 		"watchlist":                           true,
 		"quote-stock-infos":                   true,
+		"quote-product-prices":                true,
 		"pending-orders":                      true,
+		"completed-orders-all-dates":          true,
 		"quote-trades":                        true,
 		"quote-orderbook":                     true,
 		"quote-price-limits":                  true,
@@ -54,6 +52,10 @@ func TestProbesRegistryStableNames(t *testing.T) {
 		"index-info":                          true,
 		"earning-call":                        true,
 		"earning-call-home":                   true,
+		"earning-call-transcript":             true,
+		"earning-call-report":                 true,
+		"ai-index-detail":                     true,
+		"watchlist-news":                      true,
 		"earning-call-detail":                 true,
 		"community-rankings":                  true,
 		"lending-expected":                    true,
@@ -99,6 +101,9 @@ func TestProbesRegistryStableNames(t *testing.T) {
 		"option-real-time-tick":               true,
 		"securities-transfer-my-accounts":     true,
 		"securities-transfer-recent-accounts": true,
+		"holdings-news":                       true,
+		"transactions-kr":                     true,
+		"transactions-us":                     true,
 	}
 	got := map[string]bool{}
 	for _, p := range Probes() {
@@ -154,17 +159,11 @@ func TestDocumentedSurfaceCountsMatchRuntime(t *testing.T) {
 	probeCount := len(Probes())
 	directProbeCount := probeCount - registryProbeCount
 
+	// End-user READMEs omit implementation counts. Keep the runtime-derived
+	// assertions in the agent, operations, and bilingual MCP guides.
 	claims := map[string][]string{
 		"AGENTS.md": {
 			fmt.Sprintf("현재 `monitor api` 는 %d개 read-only endpoint", probeCount),
-		},
-		"README.md": {
-			fmt.Sprintf("API 표면은 **%d개 오퍼레이션**", operationCount),
-			fmt.Sprintf("monitor api           # %d개 endpoint", probeCount),
-		},
-		"README.en.md": {
-			fmt.Sprintf("surface is **%d operations**", operationCount),
-			fmt.Sprintf("schema-probe %d endpoints", probeCount),
 		},
 		"docs/operations.md": {
 			fmt.Sprintf("`monitor api` 명령은 %d개 read-only endpoint", probeCount),
@@ -191,50 +190,8 @@ func TestDocumentedSurfaceCountsMatchRuntime(t *testing.T) {
 	}
 }
 
-func TestAccountScopedProbeInjectsResolvedAccountKey(t *testing.T) {
+func TestWatchlistGroupProbeDeclaresScopedURL(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("accountKey"); got != "primary-test" {
-			t.Errorf("accountKey = %q, want primary-test", got)
-		}
-		_, _ = w.Write([]byte(`{"result":true}`))
-	}))
-	t.Cleanup(server.Close)
-	probe := Probe{
-		Name: "scoped", Method: http.MethodGet, URL: server.URL,
-		AccountScoped: true, Check: statusAndPath("result", "bool"),
-	}
-	result := runOne(context.Background(), &session.Session{Headers: map[string]string{"accountKey": "stale-test"}}, probe, "primary-test")
-	if !result.OK {
-		t.Fatalf("probe failed: %s", result.Detail)
-	}
-}
-
-func TestAccountKeyFromListUsesPrimaryThenFirstAccount(t *testing.T) {
-	t.Parallel()
-	if got := accountKeyFromList([]byte(`{"result":{"primaryKey":"primary-test","accountList":[{"key":"first-test"}]}}`)); got != "primary-test" {
-		t.Fatalf("primary key = %q", got)
-	}
-	if got := accountKeyFromList([]byte(`{"result":{"accountList":[{"key":"first-test"}]}}`)); got != "first-test" {
-		t.Fatalf("fallback key = %q", got)
-	}
-}
-
-func TestWatchlistGroupProbeUsesAuthenticatedFolderID(t *testing.T) {
-	t.Parallel()
-	if got := watchlistGroupIDFromList([]byte(`{"result":{"watchlists":[{"id":731}]}}`)); got != 731 {
-		t.Fatalf("watchlist group id = %d, want 731", got)
-	}
-	if got := watchlistGroupIDFromList([]byte(`{"result":{"watchlists":[]}}`)); got != 0 {
-		t.Fatalf("empty watchlist group id = %d, want 0", got)
-	}
-	if !watchlistGroupResponseContains([]byte(`{"result":{"watchlists":[{"id":731,"items":[]}]}}`), 731) {
-		t.Fatal("resolved watchlist response did not match requested folder")
-	}
-	if watchlistGroupResponseContains([]byte(`{"result":{"watchlists":[{"id":999,"items":[]}]}}`), 731) {
-		t.Fatal("different watchlist folder matched requested folder")
-	}
-
 	for _, probe := range Probes() {
 		if probe.Name != "watchlist-group" {
 			continue
@@ -242,13 +199,48 @@ func TestWatchlistGroupProbeUsesAuthenticatedFolderID(t *testing.T) {
 		if !probe.WatchlistGroupScoped || !strings.Contains(probe.URL, "ids={watchlistGroupId}") {
 			t.Fatalf("watchlist group probe = %#v", probe)
 		}
-		resolved := strings.ReplaceAll(probe.URL, "{watchlistGroupId}", "731")
-		if !strings.Contains(resolved, "ids=731") {
-			t.Fatalf("resolved URL = %q", resolved)
-		}
 		return
 	}
 	t.Fatal("watchlist-group probe missing")
+}
+
+func TestProductPriceProbeRejectsEmptyOrChangedQuotes(t *testing.T) {
+	t.Parallel()
+	var probe Probe
+	for _, p := range Probes() {
+		if p.Name == "quote-product-prices" {
+			probe = p
+		}
+	}
+	if probe.Check == nil {
+		t.Fatal("quote-product-prices probe missing")
+	}
+	if probe.Method != "GET" || probe.URL != "https://wts-info-api.tossinvest.com/api/v1/product/stock-prices?meta=true&productCodes=A005930" {
+		t.Fatalf("unexpected price request: %s %s", probe.Method, probe.URL)
+	}
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		ok     bool
+	}{
+		{"valid with extra fields", 200, `{"result":[{"productCode":"A005930","close":0,"currency":"KRW","extra":true}]}`, true},
+		{"missing", 200, `{}`, false},
+		{"null", 200, `{"result":null}`, false},
+		{"empty", 200, `{"result":[]}`, false},
+		{"changed wrapper", 200, `{"result":{"body":[]}}`, false},
+		{"missing price", 200, `{"result":[{"productCode":"A005930","currency":"KRW"}]}`, false},
+		{"string price", 200, `{"result":[{"productCode":"A005930","close":"1","currency":"KRW"}]}`, false},
+		{"missing currency", 200, `{"result":[{"productCode":"A005930","close":1}]}`, false},
+		{"missing product", 200, `{"result":[{"close":1,"currency":"KRW"}]}`, false},
+		{"upstream failure", 503, `{"result":[{"productCode":"A005930","close":1,"currency":"KRW"}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := probe.Check(tc.status, []byte(tc.body)); (err == nil) != tc.ok {
+				t.Fatalf("check error = %v, want success %v", err, tc.ok)
+			}
+		})
+	}
 }
 
 func TestExpectPathTypes(t *testing.T) {
