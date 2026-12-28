@@ -1,19 +1,18 @@
 {
   "source": "tossinvest.com web bundles (www + service)",
-  "build_id": "zMtsAheUIMoXTqjuPUuHq",
+  "build_id": "gKxUWeZklrLlSFE1_ohuU",
   "build_ids": [
-    "WfYOMWZD9yjBFWpdUzuo7",
-    "iPxN7CCc8VSUsE9ymOGzL",
-    "zMtsAheUIMoXTqjuPUuHq"
+    "RKK4G5Zung046lZ-d1be5",
+    "gKxUWeZklrLlSFE1_ohuU"
   ],
-  "chunk_count": 579,
-  "total": 2064,
+  "chunk_count": 557,
+  "total": 2127,
   "counts": {
-    "implemented": 190,
-    "candidate": 818,
-    "excluded": 1056,
+    "implemented": 189,
+    "candidate": 850,
+    "excluded": 1088,
     "candidate_next": 3,
-    "meaningful": 1008
+    "meaningful": 1039
   },
   "overrides": {
     "/api/v1/openapi/client/allowed-ips": {
@@ -814,6 +813,13 @@
       "host": "wts-api",
       "first_seen": "2026-06-19"
     },
+    "/api/v1/account/additional-account-open/steps": {
+      "status": "excluded",
+      "note": "account opening flow",
+      "method": "GET",
+      "host": "wts-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v1/account/additional-account-open/terms/agreement": {
       "status": "excluded",
       "note": "account opening flow",
@@ -1100,6 +1106,20 @@
       "method": "GET",
       "host": "wts-cert-api",
       "first_seen": "2026-06-19"
+    },
+    "/api/v1/account/frontend/ria/sales-status": {
+      "status": "excluded",
+      "note": "onboarding/eligibility UI",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/account/frontend/ria/termination-preview": {
+      "status": "excluded",
+      "note": "onboarding/eligibility UI",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/account/frontend/terms/agree-all": {
       "status": "excluded",
@@ -2890,6 +2910,28 @@
       "host": "wts-api",
       "first_seen": "2026-11-07"
     },
+    "/api/v1/community/additional-auth": {
+      "status": "candidate",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/community/additional-auth/request": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/community/additional-auth/request/continue": {
+      "status": "candidate",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/community/additional-auth/request/stop": {
+      "status": "candidate",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v1/community/board/{subjectId}/recommend-profiles": {
       "status": "candidate",
       "method": "GET",
@@ -3054,6 +3096,12 @@
       "host": "wts-cert-api",
       "first_seen": "2026-11-23"
     },
+    "/api/v1/company-events/ipo-lounge/{loungeKey}/character/rocket": {
+      "status": "candidate",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v1/company-events/ipo-lounge/{loungeKey}/character/snapshot": {
       "status": "candidate",
       "method": "GET",
@@ -3083,6 +3131,12 @@
       "method": "POST",
       "host": "wts-cert-api",
       "first_seen": "2026-11-23"
+    },
+    "/api/v1/company-events/ipo-lounge/{loungeKey}/share-link": {
+      "status": "candidate",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/company-events/ipo-lounge/{loungeKey}/share-status": {
       "status": "candidate",
@@ -3365,6 +3419,12 @@
     "/api/v1/csrf-token": {
       "status": "candidate",
       "first_seen": "2026-11-15"
+    },
+    "/api/v1/customer-center/holidays": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/customer-center/is-holiday": {
       "status": "candidate",
@@ -5090,9 +5150,33 @@
         "verdict": "not-found"
       }
     },
+    "/api/v1/mds/info/cfd": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/mds/info/credit": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v1/mds/info/krx-extended-hour-support-yn": {
       "status": "candidate",
       "first_seen": "2026-09-03"
+    },
+    "/api/v1/mds/info/lending-trading": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/mds/info/short-selling-trend": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/mds/info/trading-trend": {
       "status": "candidate",
@@ -6616,6 +6700,13 @@
       "host": "wts-cert-api",
       "first_seen": "2026-11-07"
     },
+    "/api/v1/pension/frontend/deposit/peer-average": {
+      "status": "excluded",
+      "note": "pension account flow",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v1/pension/frontend/deposit/pre-check": {
       "status": "excluded",
       "note": "pension account flow",
@@ -6808,6 +6899,12 @@
       "method": "GET",
       "host": "wts-cert-api",
       "first_seen": "2026-09-02"
+    },
+    "/api/v1/portal/customer-center/cards": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/post/road-addresses/{roadAddressManagementNo}/address-details": {
       "status": "candidate",
@@ -7075,6 +7172,34 @@
         "verdict": "not-found"
       }
     },
+    "/api/v1/promotion-operation/attendance/question/by-month/{yearMonth}": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion-operation/attendance/question/price": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion-operation/attendance/question/upsert": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion-operation/attendance/summary": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v1/promotion/account-open-quiz/init": {
       "status": "excluded",
       "note": "marketing/promotion",
@@ -7257,10 +7382,75 @@
       "host": "wts-cert-api",
       "first_seen": "2026-06-19"
     },
-    "/api/v1/promotion/attendance": {
+    "/api/v1/promotion/attendance/admin/add/mission": {
       "status": "excluded",
       "note": "marketing/promotion",
-      "first_seen": "2026-11-15"
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/admin/initialize/today-participation": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/admin/initialize/user-histories": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/admin/initialize/user-histories/{userId}": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/admin/mark/answer": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/admin/mark/correct": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/admin/publish-question/{stockCode}": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/admin/publish-today-question/{stockCode}": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/admin/remove-today-question": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/board": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/promotion/attendance/has-participated": {
       "status": "excluded",
@@ -7268,6 +7458,34 @@
       "method": "GET",
       "host": "wts-cert-api",
       "first_seen": "2026-06-19"
+    },
+    "/api/v1/promotion/attendance/intelligence": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/mission-status": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/predict": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/attendance/prediction/question": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/promotion/auto-trade/event": {
       "status": "excluded",
@@ -7725,6 +7943,13 @@
       "host": "wts-cert-api",
       "first_seen": "2026-08-24"
     },
+    "/api/v1/promotion/dividend-schedule/calendar": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v1/promotion/dividend-schedule/daily/{date}": {
       "status": "excluded",
       "note": "marketing/promotion",
@@ -7738,6 +7963,13 @@
       "method": "GET",
       "host": "wts-cert-api",
       "first_seen": "2026-11-30"
+    },
+    "/api/v1/promotion/dividend-schedule/stocks/{productCode}/upcoming": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/promotion/fractional-buy/orders/none": {
       "status": "excluded",
@@ -8216,6 +8448,41 @@
       "method": "GET",
       "host": "wts-api",
       "first_seen": "2026-09-21"
+    },
+    "/api/v1/promotion/recap-2026": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/recap-2026/event-period": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/recap-2026/test/presets": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/recap-2026/test/users/{userId}/judgment": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/promotion/recap-2026/test/users/{userId}/preset": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "PUT",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/promotion/reward-stock/receivable": {
       "status": "excluded",
@@ -10345,6 +10612,20 @@
       "host": "wts-cert-api",
       "first_seen": "2026-10-12"
     },
+    "/api/v1/stockinout/intra-firm/draft/back-to-confirm": {
+      "status": "excluded",
+      "note": "intra-firm stock transfer flow (asset movement)",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/stockinout/intra-firm/draft/confirm": {
+      "status": "excluded",
+      "note": "intra-firm stock transfer flow (asset movement)",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v1/stockinout/intra-firm/draft/items/{productCode}": {
       "status": "excluded",
       "note": "intra-firm stock transfer flow (asset movement)",
@@ -10923,6 +11204,10 @@
         "verdict": "worth-review"
       }
     },
+    "/api/v1/trading/market-hours": {
+      "status": "candidate",
+      "first_seen": "2026-12-28"
+    },
     "/api/v1/trading/markets/us-opt/options/average-price": {
       "status": "candidate",
       "method": "GET",
@@ -11495,22 +11780,7 @@
       "note": "telemetry/AB",
       "first_seen": "2026-11-15"
     },
-    "/api/v1/tuba/guests": {
-      "status": "excluded",
-      "note": "telemetry/AB",
-      "first_seen": "2026-11-15"
-    },
     "/api/v1/tuba/guests/independent-variables": {
-      "status": "excluded",
-      "note": "telemetry/AB",
-      "first_seen": "2026-11-15"
-    },
-    "/api/v1/tuba/guests/with-upsert": {
-      "status": "excluded",
-      "note": "telemetry/AB",
-      "first_seen": "2026-11-15"
-    },
-    "/api/v1/tuba/member": {
       "status": "excluded",
       "note": "telemetry/AB",
       "first_seen": "2026-11-15"
@@ -11520,10 +11790,10 @@
       "note": "telemetry/AB",
       "first_seen": "2026-11-15"
     },
-    "/api/v1/tuba/members/with-upsert": {
+    "/api/v1/tuba/members/upsert": {
       "status": "excluded",
       "note": "telemetry/AB",
-      "first_seen": "2026-11-15"
+      "first_seen": "2026-12-28"
     },
     "/api/v1/tuba/wts/distributions/is-target/by-device-id": {
       "status": "excluded",
@@ -11817,6 +12087,20 @@
       "method": "POST",
       "host": "wts-cert-api",
       "first_seen": "2026-10-19"
+    },
+    "/api/v1/user-profiles/mute-keywords": {
+      "status": "excluded",
+      "note": "UI personalization/prefs",
+      "method": "GET,POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v1/user-profiles/mute-keywords/{id}": {
+      "status": "excluded",
+      "note": "UI personalization/prefs",
+      "method": "DELETE,PUT",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v1/user-profiles/pinned-comments/recommend": {
       "status": "excluded",
@@ -12508,6 +12792,30 @@
       "host": "wts-api",
       "first_seen": "2026-09-21"
     },
+    "/api/v2/asset-snapshot/all-accounts/chart/{range}/{stepUnit}": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v2/asset-snapshot/all-accounts/page": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v2/asset-snapshot/chart/{range}/{stepUnit}": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v2/asset-snapshot/page": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v2/autotrade/plan/find": {
       "status": "implemented",
       "method": "GET",
@@ -12667,10 +12975,6 @@
         ],
         "at": "2026-09-03"
       }
-    },
-    "/api/v2/dashboard/common/major-indicator/integrated-infos": {
-      "status": "candidate",
-      "first_seen": "2026-11-15"
     },
     "/api/v2/dashboard/common/orderable-amount": {
       "status": "candidate",
@@ -12891,6 +13195,18 @@
         "body": [],
         "at": "2026-09-03"
       }
+    },
+    "/api/v2/index-infos/trade/trend": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v2/index-infos/trade/trend/accumulated": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v2/index-infos/{code}": {
       "status": "implemented",
@@ -13751,10 +14067,19 @@
       "host": "wts-cert-api",
       "first_seen": "2026-06-19"
     },
-    "/api/v2/promotion/attendance": {
+    "/api/v2/promotion/attendance/attend": {
       "status": "excluded",
       "note": "marketing/promotion",
-      "first_seen": "2026-11-15"
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v2/promotion/attendance/prediction/check/{missionId}": {
+      "status": "excluded",
+      "note": "marketing/promotion",
+      "method": "POST",
+      "host": "wts-cert-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v2/promotion/cashback/recommend-stocks": {
       "status": "excluded",
@@ -14327,8 +14652,10 @@
         "at": "2026-09-03"
       }
     },
-    "/api/v2/stock-infos/consensus": {
-      "status": "implemented",
+    "/api/v2/stock-infos/consensus/{stockCode}": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
       "first_seen": "2026-06-19"
     },
     "/api/v2/stock-infos/earnings-consensus/{stockCode}/{period}": {
@@ -14351,11 +14678,47 @@
         "verdict": "http-500"
       }
     },
+    "/api/v2/stock-infos/trade/trend": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v2/stock-infos/trade/trend/accumulated": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v2/stock-infos/trade/trend/confirmed": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v2/stock-infos/trade/trend/program": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v2/stock-infos/trade/trend/provisional": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v2/stock-infos/{code}": {
       "status": "implemented",
       "method": "GET",
       "host": "wts-info-api",
       "first_seen": "2026-09-01"
+    },
+    "/api/v2/stock-infos/{stockCode}/overview": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v2/stock-prices/close/{range}": {
       "status": "candidate",
@@ -15216,6 +15579,12 @@
       "host": "wts-cert-api",
       "first_seen": "2026-06-19"
     },
+    "/api/v3/index-infos/trade/trend": {
+      "status": "candidate",
+      "method": "GET",
+      "host": "wts-info-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v3/index-prices": {
       "status": "candidate",
       "method": "GET",
@@ -15274,6 +15643,10 @@
         "at": "2026-09-03"
       }
     },
+    "/api/v3/ipd-toss-survey": {
+      "status": "candidate",
+      "first_seen": "2026-12-28"
+    },
     "/api/v3/ipd-toss-survey/forms": {
       "status": "candidate",
       "first_seen": "2026-06-19",
@@ -15283,6 +15656,10 @@
         "status": 404,
         "verdict": "not-found"
       }
+    },
+    "/api/v3/ipd-toss-survey/v2/forms": {
+      "status": "candidate",
+      "first_seen": "2026-12-28"
     },
     "/api/v3/kyc/agent/agent-mode-kyc-reprocess": {
       "status": "excluded",
@@ -16042,6 +16419,10 @@
       "note": "Build zohm1Acaa2LR63_36yS6O, module 64370 export NQ; CERT GET with accountKey. Live-verified on 2026-09-14: optional kr/us market, executedOnly=false, size/number and server key cursor; result.body nonempty order rows, pagingParam and lastPage. Used by orders completed --all-dates and completed_orders all_dates. Optional filter enum remains unexposed. See change-analysis/2026-09-14-wts.md.",
       "first_seen": "2026-09-14"
     },
+    "/api/v3/trading/my-orders/completed/filters": {
+      "status": "candidate",
+      "first_seen": "2026-12-28"
+    },
     "/api/v3/trading/order/bulk-cancel": {
       "status": "candidate",
       "first_seen": "2026-11-15"
@@ -16320,6 +16701,20 @@
       "note": "login flow (handled by auth-helper)",
       "first_seen": "2026-11-15"
     },
+    "/api/v4/login/wts/sms/password": {
+      "status": "excluded",
+      "note": "login flow (handled by auth-helper)",
+      "method": "POST",
+      "host": "wts-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v4/login/wts/sms/password/keyboard": {
+      "status": "excluded",
+      "note": "login flow (handled by auth-helper)",
+      "method": "POST",
+      "host": "wts-api",
+      "first_seen": "2026-12-28"
+    },
     "/api/v4/my-assets/summaries/markets/all/overview": {
       "status": "implemented",
       "method": "GET",
@@ -16349,6 +16744,24 @@
         "status": 400,
         "verdict": "needs-params"
       }
+    },
+    "/api/v4/sms-auth/keyboard": {
+      "status": "candidate",
+      "method": "POST",
+      "host": "wts-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v4/sms-auth/request": {
+      "status": "candidate",
+      "method": "POST",
+      "host": "wts-api",
+      "first_seen": "2026-12-28"
+    },
+    "/api/v4/sms-auth/verify": {
+      "status": "candidate",
+      "method": "POST",
+      "host": "wts-api",
+      "first_seen": "2026-12-28"
     },
     "/api/v4/stock-prices/bidoffer": {
       "status": "candidate",
@@ -16448,11 +16861,10 @@
     "paper-trading-us-options": {
       "lifecycle": "rolling_out",
       "stability": "experimental",
-      "checked_at": "2026-11-30",
+      "checked_at": "2026-12-28",
       "active_build_ids": [
-        "WfYOMWZD9yjBFWpdUzuo7",
-        "iPxN7CCc8VSUsE9ymOGzL",
-        "zMtsAheUIMoXTqjuPUuHq"
+        "RKK4G5Zung046lZ-d1be5",
+        "gKxUWeZklrLlSFE1_ohuU"
       ],
       "bundle_markers": {
         "option.paper.wts.open": true
@@ -16559,5 +16971,5 @@
       ]
     }
   },
-  "updated_at": "2026-11-30"
+  "updated_at": "2026-12-28"
 }
